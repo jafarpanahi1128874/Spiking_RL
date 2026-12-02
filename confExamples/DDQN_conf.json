@@ -10,30 +10,32 @@
         "startEbsilon": 1.0,
         "endEbsilon": 0.1,
         "numUpdateTS": 4,
-        "nEpisodes": 15000,
+        "nEpisodes": 1000000,
         "maxNumTimeSteps": 1000
     },
     "env": "LunarLander-v3",
     "env_options": {},
     "network": "snn",
     "network_options": {
-        "hidden_layers": [64, 64],
+        "hidden_layers": [
+            64,
+            64
+        ],
         "snn_tSteps": 25,
         "snn_beta": 0.95
     },
     "continue_run": false,
     "agents": 1,
     "extra_info": "",
-    "max_run_time": 12600, 
+    "max_run_time": 12600,
     "stop_learning_at_win_percent": 80,
     "train_max_time": 12600,
     "upload_to_cloud": false,
     "local_backup": true,
     "debug": true,
     "stop_condition": {
-        "maxEpisodes": 99999999999,
-        "maxAvgPoint": 99999999999,
         "maxTimesteps": 1000000
     },
-    "finished": false
+    "finished": false,
+    "seed": 0
 }

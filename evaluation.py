@@ -11,16 +11,26 @@ import torch
 
 
 class PeriodicEvaluation:
-    """Schedule evaluation by completed episodes and save separate milestone results."""
+    """Evaluate at completed-episode boundaries, by steps or legacy episode counts."""
 
     def __init__(self, options, training_env, env_options, output_dir=None):
         self.options = copy.deepcopy(options)
         self.output_dir = Path(output_dir) if output_dir is not None else None
         self.last_episode = 0
+        self.last_training_timesteps = None
+        self.best_success_rate = None
+        self.best_improved = False
         self.latest_result = None
         if not self.options:
             return
-        for name in ("intervalEpisodes", "numEpisodes", "maxNumTimeSteps"):
+        from evaluation_report import validate_target
+
+        validate_target(self.options.get("successThresholdPercent", 95.0),
+                        self.options.get("consecutiveEvaluations", 3))
+        intervals = [key for key in ("intervalTimesteps", "intervalEpisodes") if key in self.options]
+        if len(intervals) != 1:
+            raise ValueError("Specify exactly one evaluation interval: intervalTimesteps or intervalEpisodes")
+        for name in (*intervals, "numEpisodes", "maxNumTimeSteps"):
             value = self.options[name]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"evaluation.{name} must be a positive integer")
@@ -43,25 +53,39 @@ class PeriodicEvaluation:
             key: value for key, value in env_options.items() if key != "obsNormalizer"
         })
 
-    def is_due(self, completed_episodes):
-        return bool(self.options) and completed_episodes > self.last_episode and (
-            completed_episodes % self.options["intervalEpisodes"] == 0
-        )
+    def is_due(self, completed_episodes, training_timesteps=None, *, final=False):
+        if not self.options:
+            return False
+        if (final and self.options.get("evaluateAtEnd", False)
+                and training_timesteps is not None and training_timesteps > 0
+                and training_timesteps != self.last_training_timesteps):
+            return True
+        if "intervalTimesteps" in self.options:
+            interval = self.options["intervalTimesteps"]
+            return (training_timesteps is not None and training_timesteps > 0
+                    and training_timesteps // interval > (self.last_training_timesteps or 0) // interval)
+        return completed_episodes > self.last_episode and completed_episodes % self.options["intervalEpisodes"] == 0
 
     def state_dict(self):
-        return {"lastEpisode": self.last_episode}
+        return {"lastEpisode": self.last_episode,
+                "lastTrainingTimesteps": self.last_training_timesteps,
+                "bestSuccessRatePercent": self.best_success_rate}
 
     def load_state_dict(self, state):
         # The loaded checkpoint is authoritative; result files may be ahead of it.
         self.last_episode = state.get("lastEpisode", 0)
+        self.last_training_timesteps = state.get("lastTrainingTimesteps")
+        self.best_success_rate = state.get("bestSuccessRatePercent")
+        self.best_improved = False
 
     def _make_env(self):
         if self.env_spec is not None:
             return gym.make(copy.deepcopy(self.env_spec))
         return self.env_class(**copy.deepcopy(self.env_options))
 
-    def run_if_due(self, completed_episodes, network, normalizer=None):
-        if not self.is_due(completed_episodes):
+    def run_if_due(self, completed_episodes, network, normalizer=None, *, training_timesteps=None, final=False):
+        self.best_improved = False
+        if not self.is_due(completed_episodes, training_timesteps, final=final):
             return
         print(f"Evaluating after {completed_episodes} training episodes...")
         records = evaluate_controller(
@@ -70,6 +94,7 @@ class PeriodicEvaluation:
         )
         self.latest_result = {
             "trainingEpisode": completed_episodes,
+            "trainingTimesteps": int(training_timesteps) if training_timesteps is not None else None,
             "evaluationOptions": copy.deepcopy(self.options),
             "episodes": records,
             "summary": summarize_evaluation(records),
@@ -86,6 +111,11 @@ class PeriodicEvaluation:
             finally:
                 temporary.unlink(missing_ok=True)
         self.last_episode = completed_episodes
+        self.last_training_timesteps = int(training_timesteps) if training_timesteps is not None else None
+        rate = self.latest_result["summary"]["successRatePercent"]
+        if rate is not None and (self.best_success_rate is None or rate > self.best_success_rate):
+            self.best_success_rate = rate
+            self.best_improved = True
         print(f"Evaluation complete: {len(records)} episodes.")
         return self.latest_result
 
@@ -102,6 +132,10 @@ def summarize_evaluation(records):
         "successRatePercent": (
             100.0 * sum(row["success"] for row in records) / len(records) if records else None
         ),
+        "timeoutRatePercent": (
+            100.0 * sum(row["terminationReason"] == "timeout" for row in records) / len(records)
+            if records else None
+        ),
         "failureBreakdown": {
             "timeouts": sum(row["terminationReason"] == "timeout" for row in records),
             "jointLimitViolations": sum(row["terminationReason"] == "joint_limit" for row in records),
@@ -111,6 +145,29 @@ def summarize_evaluation(records):
         suffix = field[0].upper() + field[1:]
         summary["mean" + suffix] = statistic(field, np.mean)
         summary["std" + suffix] = statistic(field, np.std)  # Population standard deviation.
+    return summary
+
+
+def terminal_metrics(info, *, truncated=False):
+    """Physical terminal measurements, independent of normalized observations."""
+    angle, target = info.get("angleRad"), info.get("targetAngleRad")
+    velocity = info.get("angularVelocityRadPerSec")
+    return {
+        "terminationReason": info.get("terminationReason") or ("timeout" if truncated else None),
+        "finalAngularErrorRad": abs(float(target) - float(angle)) if target is not None and angle is not None else None,
+        "finalAngularSpeedRadPerSec": abs(float(velocity)) if velocity is not None else None,
+    }
+
+
+def summarize_training(history):
+    """Rolling success, timeouts and physical errors for lightweight progress files."""
+    summary = {
+        "successRatePercent": 100.0 * sum(bool(row["isWon"]) for row in history) / len(history),
+        "timeoutRatePercent": 100.0 * sum(row.get("terminationReason") == "timeout" for row in history) / len(history),
+    }
+    for field in ("finalAngularErrorRad", "finalAngularSpeedRadPerSec"):
+        values = [row[field] for row in history if row.get(field) is not None]
+        summary["mean" + field[0].upper() + field[1:]] = float(np.mean(values)) if values else None
     return summary
 
 
@@ -203,6 +260,7 @@ def evaluate_controller(network, make_env, reset_cases, max_steps, *, normalizer
                         "episode": episode + 1,
                         "seed": reset_kwargs["seed"],
                         "initialState": initial_state,
+                        "initialAngleRad": float(initial_state[0]) if initial_state is not None else None,
                         "initialObservation": initial_observation,
                         "return": episode_return,
                         "timesteps": step,

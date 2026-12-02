@@ -7,7 +7,8 @@ import random
 import time
 from utils import *
 from models import *
-from evaluation import PeriodicEvaluation
+from evaluation import PeriodicEvaluation, terminal_metrics, summarize_training
+from experiment_utils import initial_condition, episode_seed, write_episode_start
 
 
 class DDQN():
@@ -140,6 +141,8 @@ class DDQN():
         self.envOptions = args["env_options"]
         self.stateSize = args["stateSize"]
         self.stop_condition = args["stop_condition"]
+        self.runSeed = args.get("seed", 0)
+        self.managedExperiment = args.get("managed_experiment", False)
         self.evaluation = PeriodicEvaluation(
             args["algorithm_options"].get("evaluation"), self.env, self.envOptions,
             output_dir=os.path.join(self.runSavePath, "evaluation"),
@@ -380,13 +383,14 @@ class DDQN():
         """
 
         # Print the training status. Print only once each delay second to avoid jitters. 
-        if delay < (time.time() - lastPrintTime):
+        now = time.time()
+        if lastPrintTime is None or now - lastPrintTime >= delay:
             os.system('cls' if os.name == 'nt' else 'clear')
-            lastPrintTime = time.time()
-            print(f'ElapsedTime: {int(time.time() - trainingStartTime):<5}s | Episode: {kwargs["episode"]:<5} | Timestep: {kwargs["t"]:<5} | The average of the {self.avgWindow:<5} episodes is: {kwargs["epPointAvg"]:<5.2f}')
-            print(f'Latest chekpoint: {kwargs["latestCheckpoint"]} | Speed {kwargs["t"]/(time.time()-kwargs["episodeStartTime"]+1e-9):.1f} tps | ebsilon: {self.ebsilon:.3f}')
-            print(f'Remaining time of this run: {kwargs["finishTime"] - time.time():.1f}s')
-            print(f"Memory details: {self.mem.len}")
+            lastPrintTime = now
+            print(f'ElapsedTime: {int(now - trainingStartTime):<5}s | Episode: {kwargs["episode"]:<5} | Timestep: {kwargs["t"]:<5} | The average of the {self.avgWindow:<5} episodes is: {kwargs["epPointAvg"]:<5.2f}')
+            print(f'Latest chekpoint: {kwargs["latestCheckpoint"]} | Speed {kwargs["t"]/(now-kwargs["episodeStartTime"]+1e-9):.1f} tps | ebsilon: {self.ebsilon:.3f}')
+            print(f'Remaining time of this run: {kwargs["finishTime"] - now:.1f}s')
+            print(f"Memory details: {self.mem.len}", flush=True)
         
         return lastPrintTime
 
@@ -413,10 +417,14 @@ class DDQN():
             "avg_reward": float(self.avgReward),
             "overallTimestep": int(self.overallTimestep + pendingSteps),
             "stopReason": " and ".join(reasons),
+            **(summarize_training(self.lstHistory[-self.avgWindow:]) if getattr(self, "lstHistory", None) else {}),
         }
         with open(os.path.join(self.runSavePath, "training_details.json"), "w") as f:
             json.dump(details, f, indent=2)
-        for path in (os.path.join(self.runSavePath, "conf.json"), "conf.json"):
+        paths = [os.path.join(self.runSavePath, "conf.json")]
+        if not getattr(self, "managedExperiment", False):
+            paths.append("conf.json")
+        for path in paths:
             with open(path, "r+") as f:
                 config = json.load(f)
                 config["finished"] = True
@@ -453,27 +461,34 @@ class DDQN():
         episodePointHist = [] # For saving each episode's point for later demonstration
         episodeHistDf = None
         self.lstHistory = [] if self.lstHistory == None else self.lstHistory
+        write_episode_start(self.runSavePath, None, None, self.runSeed, {}, history=self.lstHistory)
         self.avgReward = -float("inf") if len(self.lstHistory) == 0 else pd.DataFrame(self.lstHistory).iloc[-self.avgWindow:]["points"].mean()
         latestCheckpoint = 0
-        _lastPrintTime = 0
+        _lastPrintTime = __trainingStartTime
         self._last100WinPercentage = 0
 
-        if self.evaluation.run_if_due(self.startEpisode, self.qNetwork_model, self.normalizer) is not None and self.localBackup:
+        final = (self.startEpisode >= self.nEpisodes or self._stopTraining_maxTimesteps()
+                 or self._stopTraining_maxEpisodes(self.startEpisode) or self._stopTraining_maxAvgPoint(self.avgReward))
+        if self._evaluate(self.startEpisode, final=final) is not None and self.localBackup:
             self._saveCheckpoint(self.startEpisode)
         if self._finishIfLimitReached(self.startEpisode):
             return True
 
         for episode in range(self.startEpisode, self.nEpisodes):
-            initialSeed = random.randint(1,1_000_000_000) # The random seed that determines the episode's I.C.
+            initialSeed = episode_seed(self.runSeed, episode + 1)
             self.state, self.info = self.env.reset(seed = initialSeed)
+            initial = initial_condition(self.env, self.info)
+            write_episode_start(self.runSavePath, episode, initialSeed, self.runSeed, initial)
+            if self.normalizeObservations:
+                self.state = self.normalizer.normalize(self.state, update=True)
             points = 0
             episodeActions  = []
             initialObservation = np.copy(self.state)
 
             tempTime = time.time()
 
+            _nActionInEpisode = np.zeros(self.nActions, dtype=int)
             if self.debugMode:
-                _nActionInEpisode = np.array([0 for _ in range(self.nActions)])
 
                 if self.networkArchitecture == "snn":
                     _totalSpikes = 0
@@ -486,8 +501,8 @@ class DDQN():
                 # use ebsilon-Greedy algorithm to take the new step
                 action = self.getAction(qValueForActions, self.ebsilon, self.actionSpace, self.device).cpu().numpy()[0]
 
+                _nActionInEpisode[action] += 1
                 if self.debugMode:
-                    _nActionInEpisode[action] += 1
                     _gradientNorms, _layerWiseNorms = computeGradientNorms(self.qNetwork_model)
                     
                     if self.networkArchitecture == "snn":
@@ -532,27 +547,33 @@ class DDQN():
                     epPointAvg = self.avgReward, 
                     finishTime = __finishTime, 
                     latestCheckpoint = latestCheckpoint, 
-                    t = t, 
+                    t = t + 1,
                     episodeStartTime = tempTime
                 )
                 
-                if terminated or truncated or __finishTime < time.time(): break
+                if (terminated or truncated or __finishTime < time.time()
+                        or self._stopTraining_maxTimesteps()):
+                    break
 
             # Save the episode history
             self.lstHistory.append({
                 "episode": episode,
                 "seed": initialSeed,
+                "runSeed": self.runSeed,
+                **initial,
                 "initialcondition": initialObservation, # Kept for backward compatibility
                 "initialObservation": initialObservation,
                 "points": points,
-                "timesteps": t,
+                "timesteps": t + 1,
+                "overallTimestep": int(self.overallTimestep),
                 "duration": time.time() - tempTime,
                 "finalEpisodeReward": reward, # For deducting if termination is for winning or losing
                 "state": "terminated" if terminated else "truncated" if truncated else "none", # terminated or truncated or none
+                **terminal_metrics(info, truncated=truncated),
                 "totalSpikes": _totalSpikes if self.networkArchitecture == "snn" and self.debugMode else None,
-                "avgSpikes": _totalSpikes/t if self.networkArchitecture == "snn" and self.debugMode else None,
+                "avgSpikes": _totalSpikes/(t + 1) if self.networkArchitecture == "snn" and self.debugMode else None,
                 "spikesPerLayer": _spikesPerLayer if self.networkArchitecture == "snn" and self.debugMode else None,
-                "avgSpikesPerLayer": [spikes/t for spikes in _spikesPerLayer] if self.networkArchitecture == "snn" and self.debugMode else None,
+                "avgSpikesPerLayer": [spikes/(t + 1) for spikes in _spikesPerLayer] if self.networkArchitecture == "snn" and self.debugMode else None,
                 "nActionInEpisode": _nActionInEpisode,
                 "totalGradientNorms": _gradientNorms if self.debugMode else None,
                 "layerWiseNorms": _layerWiseNorms if self.debugMode else None,
@@ -583,8 +604,12 @@ class DDQN():
             self.ebsilon = self.decayEbsilon(self.ebsilon, self.eDecay, self.endEbsilon)
 
             # DDQN indices are zero-based; evaluate and save completed episode counts.
-            evaluated = self.evaluation.run_if_due(episode + 1, self.qNetwork_model, self.normalizer)
-            if self.localBackup and (evaluated is not None or (episode + 1) % 100 == 0 or episode == 2):
+            final = (episode + 1 >= self.nEpisodes or self._stopTraining_maxTimesteps()
+                     or self._stopTraining_maxEpisodes(episode + 1) or self._stopTraining_maxAvgPoint(self.avgReward))
+            evaluated = self._evaluate(episode + 1, final=final)
+            if self.localBackup and (evaluated is not None or (episode + 1) % 100 == 0 or episode == 2
+                                     or self._stopTraining_maxTimesteps() or episode + 1 >= self.nEpisodes
+                                     or __finishTime < time.time()):
                 self._saveCheckpoint(episode + 1)
                 latestCheckpoint = episode + 1
             
@@ -606,42 +631,46 @@ class DDQN():
                     "reward": float(points),
                     "avg_reward": float(self.avgReward),
                     "Win Percentage (last 100)": float(self._last100WinPercentage),
+                    **summarize_training(self.lstHistory[-self.avgWindow:]),
                 }
                 
                 with open(os.path.join(self.runSavePath, f"training_details.json"), 'w') as f:
                     json.dump(episodeData, f, indent=2)
                 
 
-            # Plot the progress
-            if (episode + 1) % 100 == 0 or episode == 2:
-                # Plot the progress - Environment specific
-                if hasattr(self.env, "plotProgress"):
-                    # Extract all envSave values from the lstHistory list
-                    self.env.plotProgress([item["envSave"] for item in self.lstHistory] ,self.runSavePath)
-                
-                # Plot the progress - General
-                histDf = pd.DataFrame(self.lstHistory)
+            # Refresh saved figures after every completed episode.
+            if hasattr(self.env, "plotProgress"):
+                self.env.plotProgress([item["envSave"] for item in self.lstHistory], self.runSavePath)
 
-                plotEpisodeReward(histDf, os.path.join(self.runSavePath, f"episode_rewards.png"))
+            histDf = pd.DataFrame(self.lstHistory)
+            plotEpisodeReward(histDf, os.path.join(self.runSavePath, "episode_rewards.png"))
+            plotTrainingProcess(histDf, os.path.join(self.runSavePath, "training_process.png"))
 
-                plotTrainingProcess(histDf, os.path.join(self.runSavePath, f"training_process.png"))
+            try:
+                plotGradientNorms(histDf, os.path.join(self.runSavePath, "gradient_norms.png"))
+            except Exception as e:
+                print("Could not plot the gradient norms. Error:", e)
 
-                try:
-                    plotGradientNorms(histDf, os.path.join(self.runSavePath, f"gradient_norms.png"))
-                except Exception as e:
-                    print("Could not plot the gradient norms. Error:", e)
-
-                # Save actions to a pickle file periodically
-                try:
-                    actions_pickle_path = os.path.join(self.runSavePath, "actions.pkl")
-                    self.saveActionsToPickle(actions_pickle_path)
-                except Exception as e:
-                    print("Could not save actions.pkl. Error:", e)
+            try:
+                self.saveActionsToPickle(os.path.join(self.runSavePath, "actions.pkl"))
+            except Exception as e:
+                print("Could not save actions.pkl. Error:", e)
             
             if self._finishIfLimitReached(episode + 1):
                 return True
+            if __finishTime < time.time():
+                return False
 
-    def _saveCheckpoint(self, completed_episodes):
+    def _evaluate(self, completed_episodes, *, final=False):
+        result = self.evaluation.run_if_due(
+            completed_episodes, self.qNetwork_model, self.normalizer,
+            training_timesteps=self.overallTimestep, final=final,
+        )
+        if result is not None and self.evaluation.best_improved and self.localBackup:
+            self._saveCheckpoint(completed_episodes, best=True)
+        return result
+
+    def _saveCheckpoint(self, completed_episodes, *, best=False):
         backUpData = {
             "episode": completed_episodes - 1,  # Preserve the legacy zero-based field.
             "completedEpisodes": completed_episodes,
@@ -658,7 +687,13 @@ class DDQN():
             "experiences": self.mem.exportExperience(),
             "evaluation_state": self.evaluation.state_dict(),
             "normalizer_state": self.normalizer.state_dict() if hasattr(self.normalizer, "state_dict") else None,
+            "evaluation_result": self.evaluation.latest_result,
         }
+        if best:
+            directory = os.path.join(self.runSavePath, "best")
+            os.makedirs(directory, exist_ok=True)
+            saveModel(backUpData, os.path.join(directory, "checkpoint.pth"), backup=False)
+            return
         saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
 
     def saveActionsToPickle(self, savePath):

@@ -4,6 +4,8 @@
 tmp
 analysis
 __pycache__
+.venv/
+.dependency-install.lock
 conf.json
 runs_data/*
 studios.json

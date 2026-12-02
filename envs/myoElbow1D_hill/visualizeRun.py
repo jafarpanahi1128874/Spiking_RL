@@ -8,6 +8,13 @@ Examples:
 Headless Linux rendering requires working EGL drivers or Mesa's OSMesa library.
 """
 
+if __name__ == "__main__":
+    from pathlib import Path
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+
 import argparse
 from contextlib import ExitStack
 import os

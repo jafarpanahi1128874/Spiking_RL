@@ -11,33 +11,39 @@
         "entropyCoef": 0.01,
         "advantage_method": "gae",
         "gae_lambda": 0.95,
-        "maxEpisodesCount": 150000
+        "maxEpisodesCount": 1000000,
+        "maxGradNorm": 0.5
     },
     "env": "LunarLander-v3",
     "env_options": {},
-    "network_actor": "ann",
+    "network_actor": "snn",
     "network_actor_options": {
-        "hidden_layers": [64, 64],
-        "snn_tSteps": 25,
+        "hidden_layers": [
+            64,
+            64
+        ],
+        "snn_tSteps": 15,
         "snn_beta": 0.95
     },
     "network_critic": "ann",
     "network_critic_options": {
-        "hidden_layers": [64, 64]
+        "hidden_layers": [
+            64,
+            64
+        ]
     },
     "continue_run": true,
     "agents": 1,
     "extra_info": "",
-    "max_run_time": 12600, 
+    "max_run_time": 12600,
     "stop_learning_at_win_percent": 80,
     "train_max_time": 12600,
     "upload_to_cloud": false,
     "local_backup": true,
     "debug": true,
     "stop_condition": {
-        "maxEpisodes": 99999999999,
-        "maxAvgPoint": 99999999999,
         "maxTimesteps": 1000000
     },
-    "finished": false
+    "finished": false,
+    "seed": 0
 }

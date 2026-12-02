@@ -1,4 +1,9 @@
+if __name__ == "__main__":
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+
 from models import *
+from experiment_utils import seed_training
 from huggingface_hub import HfApi, login
 import os
 from utils import *
@@ -10,6 +15,7 @@ from DDQN import DDQN
 # Parse model arguments
 parser = modelParamParser()
 args, unknown = parser.parse_known_args()
+seed_training(args.seed)
 
 # Deserialize the JSON strings into dictionaries
 args.env_options = json.loads(args.env_options)
@@ -47,7 +53,11 @@ if args.finished:
     exit()
 
 continueLastRun = args.continue_run
-_, runSavePath = get_next_run_number_and_create_folder(continueLastRun, args)
+if args.run_save_path:
+    runSavePath = args.run_save_path
+    os.makedirs(runSavePath, exist_ok=True)
+else:
+    _, runSavePath = get_next_run_number_and_create_folder(continueLastRun, args)
 
 if "--forcedconfig" in unknown:
     # IF forced a new config, don't save the default config, save the forced one

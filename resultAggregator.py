@@ -1,3 +1,7 @@
+if __name__ == "__main__":
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+
 import os, torch, re, sys, json, zipfile, json, shutil, traceback
 from pprint import pprint
 import pandas as pd
@@ -55,7 +59,7 @@ def collect_target_files(run_dir):
     for root, _, files in os.walk(run_dir):
         for fn in files:
             ext = os.path.splitext(fn)[1].lower()
-            if ext in (".png", ".json"):
+            if ext in (".png", ".json", ".jsonl", ".csv"):
                 targets.append(os.path.join(root, fn))
 
             # Check for .pth files as well

@@ -8,7 +8,8 @@ from models import *
 import time, os, random
 import json
 from utils import plotEpisodeReward, plotTrainingProcess, plotGradientNorms, loadNetwork, saveModel, checkWinCondition
-from evaluation import PeriodicEvaluation
+from evaluation import PeriodicEvaluation, terminal_metrics, summarize_training
+from experiment_utils import initial_condition, episode_seed, write_episode_start
 
 class PPO:
     def __init__(self, sessionName, args, networks):
@@ -135,6 +136,8 @@ class PPO:
         self.envOptions = args["env_options"]
         self.stateSize = args["stateSize"]
         self.stop_condition = args["stop_condition"]
+        self.runSeed = args.get("seed", 0)
+        self.managedExperiment = args.get("managed_experiment", False)
         self.evaluation = PeriodicEvaluation(
             args["algorithm_options"].get("evaluation"), self.env, self.envOptions,
             output_dir=os.path.join(self.runSavePath, "evaluation"),
@@ -156,6 +159,10 @@ class PPO:
 
         # PPO parameters
         self.learningRate = args["algorithm_options"]["learning_rate"]
+        self.maxGradNorm = args["algorithm_options"].get("maxGradNorm", 0.5)
+        if (isinstance(self.maxGradNorm, bool) or not isinstance(self.maxGradNorm, (int, float))
+                or not np.isfinite(self.maxGradNorm) or self.maxGradNorm <= 0):
+            raise ValueError("maxGradNorm must be a finite positive number")
         self.timeStepsPerBatch = args["algorithm_options"]["timeStepsPerBatch"]
         self.gamma = args["algorithm_options"]["gamma"]
         self.nUpdatesPerIteration = args["algorithm_options"]["nUpdatesPerIteration"]
@@ -282,16 +289,17 @@ class PPO:
         batchEpisodeLengths = []
         _stopTraining = False
         
-        episodeStartTime = time.time()
         t = 0
         while t < self.timeStepsPerBatch:
             # Rewards per episode
             episodeRewards = []
             
-            randomSeed = random.randint(0, 1_000_000_000 if self.extraInfo == "" else int(self.extraInfo.replace("maxSeed_", "")))
+            randomSeed = episode_seed(self.runSeed, episodeNumber + 1)
             startTimestep = t
             startTimestamp = time.time()
             obs, info = self.env.reset(seed = randomSeed)
+            initial = initial_condition(self.env, info)
+            write_episode_start(self.runSavePath, episodeNumber + 1, randomSeed, self.runSeed, initial)
 
             # Normalize observation
             if self.normalizeObservations:
@@ -299,9 +307,9 @@ class PPO:
 
             initialObservation = np.copy(obs)
             
+            _nActionInEpisode = np.zeros(self.nActions, dtype=int)
             # Debug info
             if self.debugMode:
-                _nActionInEpisode = np.array([0 for _ in range(self.nActions)])
 
                 if self.networkArchitecture == "snn":
                     _totalSpikes = 0
@@ -316,10 +324,8 @@ class PPO:
                 batchObs.append(obs)
                 action, logProb, networkInfo = self.getActions(obs)
                 
+                _nActionInEpisode[action] += 1
                 if self.debugMode:
-                    _nActionInEpisode[action] += 1
-                    _gradientNorms, _layerWiseNorms = computeGradientNorms(self.criticNetwork)
-                    
                     if self.networkArchitecture == "snn":
                         _totalSpikes += networkInfo["totalSpikes"]
                         _spikesPerLayer = [spikes + newFeedForwardSpikes for spikes, newFeedForwardSpikes in zip(_spikesPerLayer, networkInfo["spikesPerLayer"])]
@@ -338,8 +344,21 @@ class PPO:
                 # Save actions if in debugMode
                 if self.debugMode:
                     episodeActions.append(action)
+
+                # Refresh during long episodes, using the shared one-second timer.
+                self._lastPrintTime = self._printProgress(
+                    1, self._lastPrintTime, self._trainingStartTime,
+                    t=tEpisode + 1, episode=episodeNumber + 1,
+                    finishTime=self._finishTime, latestCheckpoint=self._latestCheckpoint,
+                    episodeStartTime=startTimestamp,
+                    avgActorLoss=self.avgActorLoss,
+                    avgCriticLoss=self.avgCriticLoss,
+                    avgReward=self.avgReward,
+                )
                 
-                if terminated or truncated or self._finishTime < time.time(): break
+                if (terminated or truncated or self._finishTime < time.time()
+                        or self._stopTraining_maxTimesteps(t)):
+                    break
             
             episodeNumber += 1
 
@@ -347,20 +366,24 @@ class PPO:
             self.lstHistory.append({
                 "episode": episodeNumber,
                 "seed": randomSeed,
+                "runSeed": self.runSeed,
+                **initial,
                 "initialcondition": initialObservation, # Kept for backward compatibility
                 "initialObservation": initialObservation,
                 "points": sum(episodeRewards),
                 "timesteps": t - startTimestep,
+                "overallTimestep": int(self.overallTimestep + t),
                 "duration": time.time() - startTimestamp,
                 "finalEpisodeReward": reward, # For deducting if termination is for winning or losing
                 "state": "terminated" if terminated else "truncated" if truncated else "none", # terminated or truncated or none
                 "totalSpikes": _totalSpikes if self.networkArchitecture == "snn" and self.debugMode else None,
-                "avgSpikes": _totalSpikes/t if self.networkArchitecture == "snn" and self.debugMode else None,
+                "avgSpikes": _totalSpikes/(t - startTimestep) if self.networkArchitecture == "snn" and self.debugMode else None,
                 "spikesPerLayer": _spikesPerLayer if self.networkArchitecture == "snn" and self.debugMode else None,
-                "avgSpikesPerLayer": [spikes/t for spikes in _spikesPerLayer] if self.networkArchitecture == "snn" and self.debugMode else None,
+                "avgSpikesPerLayer": [spikes/(t - startTimestep) for spikes in _spikesPerLayer] if self.networkArchitecture == "snn" and self.debugMode else None,
                 "nActionInEpisode": _nActionInEpisode,
-                "totalGradientNorms": _gradientNorms if self.debugMode else None,
-                "layerWiseNorms": _layerWiseNorms if self.debugMode else None,
+                "totalGradientNorms": None,
+                "layerWiseNorms": {},
+                **terminal_metrics(info, truncated=truncated),
                 "actions": episodeActions,
                 "envSave": self.env.envSave if hasattr(self.env, "envSave") else None,
                 "isWon": info["isWon"] if "isWon" in info else checkWinCondition(self.envName, lastEpisodeReward = reward)
@@ -392,34 +415,12 @@ class PPO:
                     "reward": float(reward),
                     "avg_reward": float(self.avgReward),
                     "Win Percentage (last 100)": float(self._last100WinPercentage),
+                    **summarize_training(self.lstHistory[-self.avgWindow:]),
                 }
                 
                 with open(os.path.join(self.runSavePath, f"training_details.json"), 'w') as f:
                     json.dump(episodeData, f, indent=2)
                 
-            # Plot the progress
-            if (episodeNumber + 1) % 100 == 0 or episodeNumber == 2:
-                # Plot the progress - General
-                self.plotProgress()
-
-                # Plot the progress - Environment specific
-                if hasattr(self.env, "plotProgress"):
-                    # Extract all envSave values from the lstHistory list
-                    self.env.plotProgress([item["envSave"] for item in self.lstHistory] ,self.runSavePath)
-
-                # update averages
-                self.avgActorLoss = np.array(self.actorLossMem[-self.avgWindow:]).mean()
-                self.avgCriticLoss = np.array(self.criticLossMem[-self.avgWindow:]).mean()
-            
-            self._lastPrintTime = self._printProgress(
-                1, self._lastPrintTime, self._trainingStartTime,
-                t = t, episode = episodeNumber, finishTime = self._trainingStartTime + self.maxRunTime, latestCheckpoint = self._latestCheckpoint,
-                episodeStartTime = episodeStartTime, 
-                avgActorLoss = self.avgActorLoss, 
-                avgCriticLoss = self.avgCriticLoss, 
-                avgReward = self.avgReward
-            )
-
             batchEpisodeLengths.append(tEpisode + 1)
             batchRewards.append(episodeRewards)
             cumEpisodeRewards.append(np.array(episodeRewards).sum())
@@ -430,8 +431,8 @@ class PPO:
             if self._finishIfLimitReached(episodeNumber, t):
                 _stopTraining = True
                 break
-            # Update this batch before evaluating, without crossing the milestone.
-            if (self.evaluation.is_due(episodeNumber) or episodeNumber >= self.totalEpisodes
+            # Update before evaluating at the first episode boundary past a milestone.
+            if (self.evaluation.is_due(episodeNumber, self.overallTimestep + t) or episodeNumber >= self.totalEpisodes
                     or self._finishTime < time.time()):
                 break
 
@@ -469,6 +470,7 @@ class PPO:
     def learn(self):
         self.lstHistory = [] if self.lstHistory == None else self.lstHistory
         _stopTraining = False
+        write_episode_start(self.runSavePath, None, None, self.runSeed, {}, history=self.lstHistory)
 
         t = self.overallTimestep
         episode = self.startEpisode
@@ -479,7 +481,9 @@ class PPO:
 
         if self.lstHistory:
             self.avgReward = float(np.mean([row["points"] for row in self.lstHistory[-self.avgWindow:]]))
-        if self.evaluation.run_if_due(episode, self.actorNetwork, self.normalizer) is not None and self.localBackup:
+        final = (episode >= self.totalEpisodes or self._stopTraining_maxTimesteps()
+                 or self._stopTraining_maxEpisodes(episode) or self._stopTraining_maxAvgPoint(self.avgReward))
+        if self._evaluate(episode, final=final) is not None and self.localBackup:
             self._saveCheckpoint(episode)
         if self._finishIfLimitReached(episode):
             return self.rewardsMem, self.actorLossMem, self.criticLossMem
@@ -507,6 +511,7 @@ class PPO:
                 # Aggregate losses for this batch (to map them to episodes)
                 batchActorLosses = []
                 batchCriticLosses = []
+                actorNorms, criticNorms = [], []
                 for i in range(self.nUpdatesPerIteration):
                     V, currentLogProbs, entropy = self.evaluate(batchObs, batchActions)
                     ratio = torch.exp(currentLogProbs - batchLogProbs)
@@ -525,11 +530,16 @@ class PPO:
                     # Calculate gradients and perform backward propagation for actor network
                     self.optimActor.zero_grad()
                     actorLoss.backward()
+                    actorNorms.append(float(torch.nn.utils.clip_grad_norm_(self.actorNetwork.parameters(), self.maxGradNorm)))
                     self.optimActor.step()
                     
                     # Calculate gradients and perform backward propagation for critic network
                     self.optimCritic.zero_grad()
                     criticLoss.backward()
+                    criticNorms.append(float(torch.nn.utils.clip_grad_norm_(self.criticNetwork.parameters(), self.maxGradNorm)))
+                    if self.debugMode:
+                        _, actorLayers = computeGradientNorms(self.actorNetwork)
+                        _, criticLayers = computeGradientNorms(self.criticNetwork)
                     self.optimCritic.step()
                 
                 # Map the average losses of this batch to its episodes
@@ -539,6 +549,13 @@ class PPO:
                 for hist in self.lstHistory[-nEpisodesInBatch:]:
                     hist["avgActorLoss"] = avgActorLossBatch
                     hist["avgCriticLoss"] = avgCriticLossBatch
+                    hist["actorGradientNorm"] = float(np.mean(actorNorms))
+                    hist["criticGradientNorm"] = float(np.mean(criticNorms))
+                    if self.debugMode:
+                        # Legacy fields remain critic-only, now measured after clipping.
+                        hist["totalGradientNorms"], hist["layerWiseNorms"] = computeGradientNorms(self.criticNetwork)
+                        hist["actorLayerWiseNorms"] = actorLayers
+                        hist["criticLayerWiseNorms"] = criticLayers
             else:
                 print(f"The network update as the last 100 episodes win percentage is {self._last100WinPercentage:.2f}% which is above the threshold of {self.stopLearningPercent:.2f}%")
                 # Still set None to make plotting easier
@@ -546,8 +563,12 @@ class PPO:
                 for hist in self.lstHistory[-nEpisodesInBatch:]:
                     hist["avgActorLoss"] = None
                     hist["avgCriticLoss"] = None
+
+            # Keep terminal loss averages current after every completed update.
+            self.avgActorLoss = float(np.mean(self.actorLossMem[-self.avgWindow:]))
+            self.avgCriticLoss = float(np.mean(self.criticLossMem[-self.avgWindow:]))
             
-            evaluated = self.evaluation.run_if_due(episode, self.actorNetwork, self.normalizer)
+            evaluated = self._evaluate(episode, final=_stopTraining or episode >= self.totalEpisodes)
             # Save only after the batch update, with its completed evaluation marker.
             if self.localBackup and (
                 evaluated is not None or episode // 100 > batch_start_episode // 100
@@ -556,12 +577,27 @@ class PPO:
             ):
                 self._saveCheckpoint(episode)
 
+            # Render complete batch history after losses have been attached to it.
+            # This also refreshes figures for the final or time-limited batch.
+            self.plotProgress()
+            if hasattr(self.env, "plotProgress"):
+                self.env.plotProgress([item["envSave"] for item in self.lstHistory], self.runSavePath)
+
             if _finishTime < time.time(): break
             if _stopTraining: break
 
         return self.rewardsMem, self.actorLossMem, self.criticLossMem
 
-    def _saveCheckpoint(self, completed_episodes):
+    def _evaluate(self, completed_episodes, *, final=False):
+        result = self.evaluation.run_if_due(
+            completed_episodes, self.actorNetwork, self.normalizer,
+            training_timesteps=self.overallTimestep, final=final,
+        )
+        if result is not None and self.evaluation.best_improved and self.localBackup:
+            self._saveCheckpoint(completed_episodes, best=True)
+        return result
+
+    def _saveCheckpoint(self, completed_episodes, *, best=False):
         backUpData = {
             "episode": completed_episodes,
             "overallTimestep": self.overallTimestep,
@@ -573,7 +609,13 @@ class PPO:
             "train_history": self.lstHistory,
             "evaluation_state": self.evaluation.state_dict(),
             "normalizer_state": self.normalizer.state_dict() if hasattr(self.normalizer, "state_dict") else None,
+            "evaluation_result": self.evaluation.latest_result,
         }
+        if best:
+            directory = os.path.join(self.runSavePath, "best")
+            os.makedirs(directory, exist_ok=True)
+            saveModel(backUpData, os.path.join(directory, "checkpoint.pth"), backup=False)
+            return
         saveModel(backUpData, os.path.join(self.runSavePath, self.saveFileName))
         self._latestCheckpoint = completed_episodes
 
@@ -663,13 +705,20 @@ class PPO:
         Returns:
             lastPrintTime (int): The updated time the last print happened
         """
-        if delay < (time.time() - lastPrintTime):
+        now = time.time()
+        if lastPrintTime is None or now - lastPrintTime >= delay:
             os.system('cls' if os.name == 'nt' else 'clear')
-            lastPrintTime = time.time()
-            print(f"ElapsedTime: {int(time.time() - trainingStartTime): <5}s | Episode: {kwargs['episode']: <5} | Timestep: {kwargs['t']: <5} | The average of the {self.avgWindow: <5} episodes is: {int(kwargs['avgReward']): <5}")
-            print(f"Latest chekpoint: {kwargs['latestCheckpoint']} | Speed {kwargs['t']/(time.time()-kwargs['episodeStartTime']+1e-9):.1f} tps")
+            lastPrintTime = now
+            print(f"ElapsedTime: {int(now - trainingStartTime): <5}s | Episode: {kwargs['episode']: <5} | Timestep: {kwargs['t']: <5} | The average of the {self.avgWindow: <5} episodes is: {int(kwargs['avgReward']): <5}")
+            print(f"Latest chekpoint: {kwargs['latestCheckpoint']} | Speed {kwargs['t']/(now-kwargs['episodeStartTime']+1e-9):.1f} tps")
             print(f"AVG Actor Loss: {kwargs['avgActorLoss']:.5f} | AVG Critic Loss: {kwargs['avgCriticLoss']:.2f} | AVG EP Reward: {kwargs['avgReward']:.2f}")
-            print(f"Remaining time of this run: {kwargs['finishTime'] - time.time():.1f}s")
+            if self.lstHistory:
+                metrics = summarize_training(self.lstHistory[-self.avgWindow:])
+                print(f"Last {min(len(self.lstHistory), self.avgWindow)} episodes: "
+                      f"success {metrics['successRatePercent']:.1f}% | timeouts {metrics['timeoutRatePercent']:.1f}% | "
+                      f"final angle error {metrics['meanFinalAngularErrorRad']} rad | "
+                      f"final speed {metrics['meanFinalAngularSpeedRadPerSec']} rad/s")
+            print(f"Remaining time of this run: {kwargs['finishTime'] - now:.1f}s", flush=True)
             
         return lastPrintTime
 
@@ -793,10 +842,14 @@ class PPO:
             "avg_reward": float(self.avgReward),
             "overallTimestep": int(self.overallTimestep + pendingSteps),
             "stopReason": " and ".join(reasons),
+            **(summarize_training(self.lstHistory[-self.avgWindow:]) if getattr(self, "lstHistory", None) else {}),
         }
         with open(os.path.join(self.runSavePath, "training_details.json"), "w") as f:
             json.dump(details, f, indent=2)
-        for path in (os.path.join(self.runSavePath, "conf.json"), "conf.json"):
+        paths = [os.path.join(self.runSavePath, "conf.json")]
+        if not getattr(self, "managedExperiment", False):
+            paths.append("conf.json")
+        for path in paths:
             with open(path, "r+") as f:
                 config = json.load(f)
                 config["finished"] = True

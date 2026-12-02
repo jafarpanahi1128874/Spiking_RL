@@ -931,6 +931,9 @@ def modelParamParser():
     parser.add_argument("--train_finish_timestamp", "-tfts", type = float, default = 0., help = "The timestamp at which entire training (all runs) is finished")
     parser.add_argument("--stop_condition", "-stopcond", type = str, default = "", help = "The training stop conditions")
     parser.add_argument("--finished", "-f", action = "store_true", help = "Is the training finished")
+    parser.add_argument("--seed", type=int, default=0, help="Independent training seed")
+    parser.add_argument("--run_save_path", default=None, help="Explicit experiment run directory")
+    parser.add_argument("--managed_experiment", action="store_true", help="Keep completion state local to this run")
     
     return parser
 
@@ -1070,7 +1073,7 @@ def plotTrainingProcess(df, saveLoc):
     df["wonEpisodes"] = True == df["isWon"]
     df["wonEpisodeCount"] = df["wonEpisodes"].cumsum()
     df["wonEpisodeCountLas100"] = df["wonEpisodes"].rolling(window=100).sum()
-    df["wonEpisodeCountPercent"] = df["wonEpisodeCount"] / (df["episode"] + 1) * 100
+    df["wonEpisodeCountPercent"] = df["wonEpisodeCount"] / np.arange(1, len(df) + 1) * 100
     df["wonEpisodeCountLas100Percent"] = df["wonEpisodeCountLas100"] / 100 * 100
 
     actionCounts = np.array(df['nActionInEpisode'].tolist())
@@ -1132,13 +1135,26 @@ def plotTrainingProcess(df, saveLoc):
     plt.close()
 
 def plotGradientNorms(df, saveLoc):
+    if {'actorGradientNorm', 'criticGradientNorm'}.issubset(df.columns):
+        fig, ax = plt.subplots(figsize=(10, 5))
+        for field, label in (("actorGradientNorm", "Actor"), ("criticGradientNorm", "Critic")):
+            ax.plot(df.episode, df[field], label=label)
+        ax.set_yscale('symlog', linthresh=1e-6)
+        ax.set(xlabel='Episode', ylabel='Mean gradient L2 norm before clipping',
+               title='Actor and critic gradients per PPO batch')
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(saveLoc)
+        plt.close(fig)
+        return
     totalNormHist = df['totalGradientNorms'].tolist()
     
     dfSeparated = pd.json_normalize(df['layerWiseNorms']).dropna()
     names = dfSeparated.columns
     nPlots = int(dfSeparated.shape[1] / 2) + 1
 
-    fig, axes = plt.subplots(nPlots, 1, sharex=True, figsize=(8, 3 * nPlots))
+    fig, axes = plt.subplots(nPlots, 1, sharex=True, figsize=(8, 3 * nPlots), squeeze=False)
+    axes = axes[:, 0]
 
     for i in range(nPlots - 1):
         ax = axes[i]

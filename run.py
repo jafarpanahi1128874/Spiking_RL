@@ -1,4 +1,8 @@
 # Runs the training script with desired parameters
+if __name__ == "__main__":
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+
 import subprocess, os, time, sys, json, torch, requests, base64
 from dotenv import load_dotenv
 from urllib.parse import urlparse
@@ -233,19 +237,6 @@ def countRunningInstances():
     except Exception:
         return 0
 
-# # Install packages
-# subprocess.check_call([sys.executable, "-m", "pip", "install", "swig"])
-# subprocess.check_call([sys.executable, "-m", "pip", "install", 'gymnasium[box2d]'])
-# subprocess.check_call([sys.executable, "-m", "pip", "install", "snntorch"])
-# subprocess.check_call([sys.executable, "-m", "pip", "install", "imageio"])
-# subprocess.check_call([sys.executable, "-m", "pip", "install", "huggingface_hub"])
-# subprocess.check_call([sys.executable, "-m", "pip", "install", "openpyxl"])
-
-# IF facing box2d not found errors, despite installing it, try following two lines:
-# conda install -c conda-forge swig box2d-py
-# pip install "gymnasium[box2d]"
-
-
 load_dotenv()
 if "--onlyshowrunninginstances" in sys.argv:
     print(f"Running instances for {os.getenv('session_name')}: {countRunningInstances()}")
@@ -310,6 +301,13 @@ else:
         raise Exception("Error reading conf.json file. Please check the file format.")
 # print(json.dumps(data))
 # exit()
+# Independent experiments use separate run folders and per-trial completion state.
+if data.get("experiments"):
+    from run_experiments import run_experiments
+
+    run_experiments(data, force_new=forceNewRun)
+    sys.exit(0)
+
 # Choose script path based on algorithm
 if data["algorithm"] == "PPO":
     scriptPath = "./train_PPO.py"
@@ -403,6 +401,8 @@ while time.time() < endTime:
     else:
         raise ValueError(f"Unknown algorithm specified in conf.json: {data['algorithm']}")
 
+    argsDict["seed"] = data.get("seed", 0)
+
     # Override continue_run if needed
     if forceNewRun:
         argsDict["continue_run"] = False
@@ -459,7 +459,7 @@ while time.time() < endTime:
     if "--forceconfig" in sys.argv:
         scriptArgs.extend([f"--forcedconfig", json.dumps(data)])
     
-    venvPath = str(os.getenv("python_venv_path"))
+    venvPath = sys.executable
 
     command = [venvPath, scriptPath] + scriptArgs
     

@@ -1,3 +1,7 @@
+if __name__ == "__main__":
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+
 from models import *
 from collections import deque, namedtuple
 from huggingface_hub import HfApi, login
@@ -217,14 +221,14 @@ if __name__ == "__main__":
             actionString += f"{action},"
 
             # Print the training status. Print only once each second to avoid jitters.
-            if 1 < (time.time() - _lastPrintTime):
+            if time.time() - _lastPrintTime >= 1:
                 os.system('cls' if os.name == 'nt' else 'clear')
                 _lastPrintTime = time.time()
                 print(f"ElapsedTime: {int(time.time() - tstart): <5}s | Episode: {episode: <5} | Timestep: {t: <5} | The average of the {numP_Average: <5} episodes is: {int(epPointAvg): <5}")
                 print(f"Latest chekpoint: {latestCheckpoint} | Speed {t/(time.time()-tempTime+1e-9):.1f} tps | ebsilon: {ebsilon:.3f} ")
                 print(f"Remaining time of this run: {maxRunTime - time.time():.1f}s | Remaining time of all trainings: {args.train_finish_timestamp - time.time():.1f}s")
                 print(f"Memory details: {mem.len}")
-                print("===========================")
+                print("===========================", flush=True)
 
             if terminated or truncated or maxRunTime < time.time() or args.train_finish_timestamp < time.time(): break
 
@@ -296,14 +300,10 @@ if __name__ == "__main__":
                 backUpToCloud(obj = __data, objName = f"{session_name}-{saveFileName}", info = uploadInfo)
                 lastUploadTime = time.time()
 
-        # Plot the progress
-        if (episode + 1) % 100 == 0 or episode == 2:
-            histDf = pd.DataFrame(lstHistory)
-
-            plotEpisodeReward(histDf, os.path.join(runSavePath, f"episode_rewards.png"))
-
-            plotTrainingProcess(histDf, os.path.join(runSavePath, f"training_process.png"))
-
-            plotGradientNorms(histDf, os.path.join(runSavePath, f"gradient_norms.png"))
+        # Refresh saved figures after every completed episode.
+        histDf = pd.DataFrame(lstHistory)
+        plotEpisodeReward(histDf, os.path.join(runSavePath, "episode_rewards.png"))
+        plotTrainingProcess(histDf, os.path.join(runSavePath, "training_process.png"))
+        plotGradientNorms(histDf, os.path.join(runSavePath, "gradient_norms.png"))
 
     env.close()

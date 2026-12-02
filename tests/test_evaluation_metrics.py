@@ -8,7 +8,7 @@ from unittest.mock import patch
 import gymnasium as gym
 import numpy as np
 
-from evaluation import evaluate_controller, summarize_evaluation
+from evaluation import evaluate_controller, summarize_evaluation, terminal_metrics, summarize_training
 from test_evaluation import InferencePolicy
 
 
@@ -37,6 +37,17 @@ class DistortingNormalizer:
 
 
 class EvaluationMetricsTest(unittest.TestCase):
+    def test_training_progress_uses_physical_errors_and_actual_episode_count(self):
+        info = {"angleRad": 0.75, "targetAngleRad": 1.0, "angularVelocityRadPerSec": -0.2}
+        history = [{"isWon": False, **terminal_metrics(info, truncated=True)},
+                   {"isWon": True, **terminal_metrics({**info, "terminationReason": "success"})}]
+        summary = summarize_training(history)
+        self.assertEqual(summary["successRatePercent"], 50)
+        self.assertEqual(summary["timeoutRatePercent"], 50)
+        self.assertEqual(summary["meanFinalAngularErrorRad"], 0.25)
+        self.assertEqual(summary["meanFinalAngularSpeedRadPerSec"], 0.2)
+        self.assertIsNone(terminal_metrics({})["finalAngularErrorRad"])
+
     def test_standard_deviations_and_successful_completion_count(self):
         records = [
             {"return": reward, "completionTimeSeconds": completion,
@@ -122,6 +133,29 @@ def make_elbow(kind):
 class ElbowStateTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def test_position_alone_does_not_earn_bonus_with_updated_config(self):
+        import json
+        from pathlib import Path
+
+        config = json.loads((Path(__file__).resolve().parents[1] / "confExamples/elbow_snn_actor_ann_critic.json").read_text())
+        env = make_elbow("myo")
+        self.addCleanup(env.close)
+        env.weights.update(config["env_options"]["rewardWeights"])
+        env.reset(options={"initState": [1.0, 1.0]})
+        calc = env._myoElbow1D_hill__calcRewards
+        for _ in range(10):
+            reward, terminated, _, won, _ = calc()
+            self.assertAlmostEqual(reward, -0.1)
+            self.assertFalse(won or terminated)
+        env.reset(options={"initState": [1.0, 0.0]})
+        for _ in range(9):
+            reward, terminated, _, won, _ = calc()
+            self.assertAlmostEqual(reward, 0.9)
+            self.assertFalse(won or terminated)
+        reward, terminated, _, won, _ = calc()
+        self.assertAlmostEqual(reward, 50.9)
+        self.assertTrue(won and terminated)
 
     def test_predefined_resets_repeat_after_different_history(self):
         for kind in ("hill", "myo"):

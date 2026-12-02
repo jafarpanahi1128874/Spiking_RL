@@ -1,6 +1,7 @@
 """Fresh-server downloads must work before any training packages are installed."""
 
 import ast
+from contextlib import chdir
 import io
 import json
 import os
@@ -164,7 +165,7 @@ class StandaloneLauncherTest(unittest.TestCase):
                     state.unlink()
                 else:
                     state.write_text(content)
-                os.environ.pop(self.helpers.CHECKED_ENV, None)
+                self.helpers._CHECKED_PROJECTS.clear()
                 with patch.object(self.helpers, "urlopen", side_effect=[
                     self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
                 ]):
@@ -197,7 +198,7 @@ class StandaloneLauncherTest(unittest.TestCase):
     def test_network_failure_and_invalid_commit_leave_record_unchanged(self):
         state = self.create_cached_project()
         for response in (OSError("network unavailable"), io.BytesIO(b'{"sha":"invalid"}')):
-            os.environ.pop(self.helpers.CHECKED_ENV, None)
+            self.helpers._CHECKED_PROJECTS.clear()
             with patch.object(self.helpers, "urlopen", side_effect=[response]):
                 with self.assertRaises((OSError, ValueError)):
                     self.helpers.ensure_project_files()
@@ -245,7 +246,71 @@ class StandaloneLauncherTest(unittest.TestCase):
                 patch.object(sys, "argv", arguments):
             with self.assertRaises(SystemExit):
                 self.helpers.prepare_launcher(entry)
-        restart.assert_called_once_with(sys.executable, [sys.executable, str(entry), *arguments[1:]])
+        restart.assert_called_once_with(sys.executable, [sys.executable, str(entry), *arguments[1:], "--skipupdate"])
+
+    def test_update_records_commit_without_setting_environment_or_creating_configs(self):
+        before = dict(os.environ)
+        with patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
+        ]):
+            self.assertTrue(self.helpers.ensure_project_files())
+        self.assertEqual(dict(os.environ), before)
+        for name in (".env", "conf.json", ".conf"):
+            self.assertFalse((self.root / name).exists())
+        self.assertTrue((self.root / self.helpers.UPDATE_STATE_FILE).is_file())
+
+    def test_inline_config_is_kept_in_memory_and_dotenv_is_read_without_exporting(self):
+        dotenv = types.ModuleType("dotenv")
+        dotenv.dotenv_values = lambda path: {"session_name": "local session"}
+        config = {"algorithm": "PPO", "train_max_time": 1, "max_run_time": 1, "finished": True}
+        before = dict(os.environ)
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                config_path = self.root / "conf.json"
+                if existing:
+                    config_path.write_text('{"name":"original config"}')
+                with chdir(self.root), patch.dict(sys.modules, {"dotenv": dotenv}), \
+                        patch.object(sys, "argv", ["run.py", "--forceconfig", "--config", json.dumps(config)]), \
+                        patch.object(self.helpers, "countRunningInstances", return_value=0), \
+                        patch.object(self.helpers, "sendTelegramMessage"), \
+                        patch.object(self.helpers.time, "time", return_value=100):
+                    self.helpers.main()
+                self.assertEqual(dict(os.environ), before)
+                if existing:
+                    self.assertEqual(config_path.read_text(), '{"name":"original config"}')
+                else:
+                    self.assertFalse(config_path.exists())
+                self.assertFalse((self.root / ".env").exists())
+
+    def test_inline_training_uses_output_snapshot_for_completion_without_creating_input_config(self):
+        dotenv = types.ModuleType("dotenv")
+        dotenv.dotenv_values = lambda path: {}
+        utilities = types.ModuleType("utils")
+        utilities.get_next_run_number_and_create_folder = lambda resume, args: (1, "runs_data/1")
+        config = json.loads((ROOT / "confExamples/DDQN_conf.json").read_text())
+        config.update(train_max_time=1, max_run_time=1, finished=False, continue_run=False)
+        before = dict(os.environ)
+
+        def train(command, **kwargs):
+            self.assertEqual(command[:3], [sys.executable, "-u", "./train_DDQN.py"])
+            self.assertIn("--managed_experiment", command)
+            self.assertNotIn("env", kwargs)
+            snapshot = self.root / "runs_data/1/conf.json"
+            snapshot.parent.mkdir(parents=True)
+            snapshot.write_text('{"finished":true}')
+            return types.SimpleNamespace(stdout=io.StringIO("done\\n"), returncode=0, wait=lambda: None)
+
+        with chdir(self.root), patch.dict(sys.modules, {"dotenv": dotenv, "utils": utilities}), \
+                patch.object(sys, "argv", ["run.py", "--forceconfig", "--config", json.dumps(config)]), \
+                patch.object(self.helpers, "countRunningInstances", return_value=0), \
+                patch.object(self.helpers, "sendTelegramMessage"), \
+                patch.object(self.helpers.time, "time", side_effect=[100, 100, 100, 102]), \
+                patch.object(self.helpers.subprocess, "Popen", side_effect=train) as process:
+            self.helpers.main()
+        process.assert_called_once()
+        self.assertEqual(dict(os.environ), before)
+        self.assertFalse((self.root / "conf.json").exists())
+        self.assertFalse((self.root / ".env").exists())
 
     def launch_project(self, entry_name, only_update):
         shutil.copyfile(ROOT / "run.py", self.root / "run.py")
@@ -255,10 +320,10 @@ class StandaloneLauncherTest(unittest.TestCase):
         files["run.py"] = (ROOT / "run.py").read_text()
         files["bootstrap.py"] = (
             'from pathlib import Path\nimport sys, types\n'
-            'def ensure_dependencies(entry):\n'
+            'def ensure_dependencies(entry, **kwargs):\n'
             '    Path(entry).with_name("installer-called").touch()\n'
             '    sys.modules["dotenv"] = types.ModuleType("dotenv")\n'
-            '    sys.modules["dotenv"].load_dotenv = lambda: None\n'
+            '    sys.modules["dotenv"].dotenv_values = lambda path: {}\n'
         )
         files["run_experiments.py"] = (
             'import json\nfrom pathlib import Path\n'
@@ -270,6 +335,7 @@ class StandaloneLauncherTest(unittest.TestCase):
             '    import argparse\n'
             '    parser = argparse.ArgumentParser()\n'
             '    parser.add_argument("--config", type=Path)\n'
+            '    parser.add_argument("--skipupdate", action="store_true")\n'
             '    args = parser.parse_args()\n'
             '    run_experiments(json.loads(args.config.read_text()))\n'
         )

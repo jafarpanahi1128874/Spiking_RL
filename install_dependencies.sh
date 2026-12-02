@@ -50,7 +50,7 @@ except (PackageNotFoundError, ValueError):
     sys.exit(1)
 PY
 then
-    if PIP_DISABLE_PIP_VERSION_CHECK=1 "$venv_python" -m pip check >/dev/null 2>&1; then
+    if "$venv_python" -m pip --disable-pip-version-check check >/dev/null 2>&1; then
         echo "Training dependencies are ready."
         exit 0
     fi

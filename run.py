@@ -20,7 +20,7 @@ DEFAULT_REPOSITORY = "jafarpanahi1128874/Spiking_RL"
 DEFAULT_BRANCH = "main"
 UPDATE_STATE_FILE = ".github-update.json"
 UPDATE_LOCK_FILE = ".github-update.lock"
-CHECKED_ENV = "SPIKING_RL_PROJECT_CHECKED"
+_CHECKED_PROJECTS = set()
 BOOTSTRAP_FILES = (
     "bootstrap.py", "install_dependencies.sh", "requirements-training.txt",
     "run.py", "run_experiments.py", "train_PPO.py", "train_DDQN.py", "models.py",
@@ -152,10 +152,10 @@ def selected_config(root):
 def ensure_project_files(entry_file=None):
     """Update only when the saved repository/ref/SHA differs or files are missing."""
     root = Path(entry_file or __file__).resolve().parent
-    marker = f"{os.getpid()}:{root}"
-    if os.environ.get(CHECKED_ENV) == marker:
-        return False  # Interpreter restarts keep the same process ID.
     repository, branch = repository_settings(root)
+    key = (root, repository, branch)
+    if key in _CHECKED_PROJECTS:
+        return False
     missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
     skip = any(flag in sys.argv for flag in ("--skipupdate", "--help", "-h", "--onlyshowrunninginstances"))
     if skip or repository in ("", "."):
@@ -184,7 +184,7 @@ def ensure_project_files(entry_file=None):
             temporary.write_text(json.dumps(state, indent=2) + "\n")
             os.replace(temporary, state_path)
             updated = True
-    os.environ[CHECKED_ENV] = marker
+    _CHECKED_PROJECTS.add(key)
     return updated
 
 
@@ -199,9 +199,12 @@ def prepare_launcher(entry_file):
         sys.exit(0)
     if updated:
         print("Restarting with the downloaded project...", flush=True)
-        os.execv(sys.executable, [sys.executable, str(Path(entry_file).resolve()), *sys.argv[1:]])
+        arguments = [sys.executable, str(Path(entry_file).resolve()), *sys.argv[1:]]
+        if "--skipupdate" not in arguments:
+            arguments.append("--skipupdate")
+        os.execv(sys.executable, arguments)
     from bootstrap import ensure_dependencies
-    ensure_dependencies(entry_file)
+    ensure_dependencies(entry_file, project_checked=True)
 
 
 def isValidPath(string):
@@ -267,11 +270,15 @@ def countRunningInstances():
         return 0
 
 def main():
-    from dotenv import load_dotenv
+    from dotenv import dotenv_values
 
-    load_dotenv()
+    settings = dotenv_values(Path(__file__).resolve().with_name(".env"))
+
+    def setting(name):
+        return os.environ.get(name, settings.get(name))
+
     if "--onlyshowrunninginstances" in sys.argv:
-        print(f"Running instances for {os.getenv('session_name')}: {countRunningInstances()}")
+        print(f"Running instances for {setting('session_name')}: {countRunningInstances()}")
         sys.exit(0)
 
     if(0 < countRunningInstances() and "--forcemultipleruns" not in sys.argv):
@@ -332,38 +339,36 @@ def main():
     endTime = startTime + data["train_max_time"]  # 3.5 hours
     maxRunTime = data["max_run_time"]
 
-    if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
-        _msg = f"Training started for session {os.getenv('session_name')}"
+    if(setting("telegram_chat_id") and setting("telegram_bot_token") and setting("telegram_bot_token") != "."):
+        _msg = f"Training started for session {setting('session_name')}"
         if monitorInstances:
             _cnt = countRunningInstances()
             _msg = _msg + f" | run.py instances: {_cnt}"
-        sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _msg)
-
-    # Replace the conf.json contents with the new parameters
-    if "--forceconfig" in sys.argv:
-        with open("conf.json", 'w') as f:
-            json.dump(data, f, indent=4)
+        sendTelegramMessage(setting("telegram_bot_token"), setting("telegram_chat_id"), _msg)
 
     argsDict = {} # Save the runs argument
     trainingEpoch = 1
     while time.time() < endTime:
-        # Check for "finished" value in the config file
-        with open('conf.json', 'r') as file:
-            _updatedJson = json.load(file)
-            if not "finished" in _updatedJson:
-                print("Finished key not found in conf.json. Please check the file format.")
-                break
+        # Inline settings stay in memory; a supplied config remains read-only.
+        if "--forceconfig" in sys.argv:
+            _updatedJson = data
+        else:
+            with open('conf.json', 'r') as file:
+                _updatedJson = json.load(file)
+        if not "finished" in _updatedJson:
+            print("Finished key not found in conf.json. Please check the file format.")
+            break
 
-            if _updatedJson["finished"]:
-                print("The config has been marked as finished. Exiting...")
-                sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), f" {os.getenv('session_name')} | The config has been marked as finished. Exiting...")
-                break
+        if _updatedJson["finished"]:
+            print("The config has been marked as finished. Exiting...")
+            sendTelegramMessage(setting("telegram_bot_token"), setting("telegram_chat_id"), f" {setting('session_name')} | The config has been marked as finished. Exiting...")
+            break
 
         # Run parameters
         if monitorInstances:
             try:
                 _cnt = countRunningInstances()
-                print(f"[monitor] {os.getenv('session_name')}: run.py instances: {_cnt}")
+                print(f"[monitor] {setting('session_name')}: run.py instances: {_cnt}")
             except Exception:
                 pass
         if data["algorithm"] == "DDQN":
@@ -468,26 +473,30 @@ def main():
         
             scriptArgs.extend([f"--{name}", str(value)])
 
+        inline_run_dir = None
         if "--forceconfig" in sys.argv:
             scriptArgs.extend([f"--forcedconfig", json.dumps(data)])
+            from argparse import Namespace
+            from utils import get_next_run_number_and_create_folder
+
+            _, inline_run_dir = get_next_run_number_and_create_folder(
+                argsDict["continue_run"], Namespace(**argsDict)
+            )
+            # Completion belongs to the output snapshot, not the input config.
+            scriptArgs.extend(["--run_save_path", str(inline_run_dir), "--managed_experiment"])
     
         venvPath = sys.executable
 
-        command = [venvPath, scriptPath] + scriptArgs
+        command = [venvPath, "-u", scriptPath] + scriptArgs
     
         try:
-            # Set environment to force unbuffered output
-            env = os.environ.copy()
-            env['PYTHONUNBUFFERED'] = '1'
-        
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,  # Merge stderr with stdout
                 text=True,
                 bufsize=0,
-                universal_newlines=True,
-                env=env
+                universal_newlines=True
             )
 
             # Read output line by line in real-time
@@ -498,6 +507,10 @@ def main():
         
             if process.returncode != 0:
                 print(f"Script failed with return code {process.returncode}")
+            elif inline_run_dir is not None:
+                snapshot = Path(inline_run_dir) / "conf.json"
+                if snapshot.is_file():
+                    data["finished"] = json.loads(snapshot.read_text()).get("finished", False)
         except FileNotFoundError:
             print(f"Virtual environment Python or script not found. Check paths: {venvPath}, {scriptPath}")
         except Exception as e:
@@ -505,12 +518,12 @@ def main():
     
         trainingEpoch += 1
 
-    if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
-        _end_msg = f"Training finished for session {os.getenv('session_name')}. Took {((time.time() - startTime)/3600):.2f} hours."
+    if(setting("telegram_chat_id") and setting("telegram_bot_token") and setting("telegram_bot_token") != "."):
+        _end_msg = f"Training finished for session {setting('session_name')}. Took {((time.time() - startTime)/3600):.2f} hours."
         if monitorInstances:
             _cnt = countRunningInstances()
             _end_msg = _end_msg + f" | run.py instances: {_cnt}"
-        sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _end_msg)
+        sendTelegramMessage(setting("telegram_bot_token"), setting("telegram_chat_id"), _end_msg)
 
     print(f"Reached the maximum run time. Trained {trainingEpoch} epochs")
 

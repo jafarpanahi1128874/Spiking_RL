@@ -10,7 +10,14 @@ from utils import *
 import numpy as np
 import gymnasium as gym
 import torch
+from dotenv import dotenv_values
 from DDQN import DDQN
+
+_settings = dotenv_values(os.path.join(os.path.dirname(__file__), ".env"))
+
+
+def setting(name):
+    return os.environ.get(name, _settings.get(name))
 
 # Parse model arguments
 parser = modelParamParser()
@@ -32,9 +39,9 @@ except:
 uploadInfo = None
 if args.upload_to_cloud:
     # Login to huggingface
-    huggingface_read = os.getenv("huggingface_read")
-    huggingface_write = os.getenv("huggingface_write")
-    repoID = os.getenv("repo_ID")
+    huggingface_read = setting("huggingface_read")
+    huggingface_write = setting("huggingface_write")
+    repoID = setting("repo_ID")
     api = HfApi()
     login(token = huggingface_write)
     
@@ -165,5 +172,5 @@ if args["algorithm"] != "DDQN":
 args["uploadInfo"] = uploadInfo
 args["run_save_path"] = runSavePath
 
-agent = DDQN(os.getenv("session_name"), args, _networks)
+agent = DDQN(setting("session_name"), args, _networks)
 agent.train()

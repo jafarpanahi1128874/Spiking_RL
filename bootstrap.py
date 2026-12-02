@@ -7,24 +7,34 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent
-READY_ENV = "SPIKING_RL_DEPENDENCIES_READY"
+READY_ARGUMENT = "--_spiking-dependencies-ready="
+_READY_FINGERPRINT = None
 
 
-def ensure_dependencies(entry_file):
+def ensure_dependencies(entry_file, project_checked=False):
     """Run the Bash installer and restart this entry point in the project venv."""
+    global _READY_FINGERPRINT
     venv = ROOT / ".venv"
     digest = hashlib.sha256(str(ROOT).encode())
     for name in ("install_dependencies.sh", "requirements-training.txt", "bootstrap.py"):
         digest.update((ROOT / name).read_bytes())
     fingerprint = digest.hexdigest()
     in_venv = Path(sys.prefix).resolve() == venv.resolve()
-    if in_venv and os.environ.get(READY_ENV) == fingerprint:
+    restarted_ready = False
+    for argument in sys.argv[1:]:
+        if argument.startswith(READY_ARGUMENT):
+            sys.argv.remove(argument)
+            restarted_ready |= argument == READY_ARGUMENT + fingerprint
+    if in_venv and (restarted_ready or _READY_FINGERPRINT == fingerprint):
+        _READY_FINGERPRINT = fingerprint
         return
 
     subprocess.run(["bash", str(ROOT / "install_dependencies.sh")], check=True)
-    os.environ[READY_ENV] = fingerprint
-    os.environ["VIRTUAL_ENV"] = str(venv)
-    os.environ["PATH"] = str(venv / "bin") + os.pathsep + os.environ.get("PATH", "")
+    _READY_FINGERPRINT = fingerprint
     if not in_venv:
         python = str(venv / "bin" / "python")
-        os.execv(python, [python, str(Path(entry_file).resolve()), *sys.argv[1:]])
+        arguments = [python, str(Path(entry_file).resolve()), *sys.argv[1:]]
+        if project_checked and "--skipupdate" not in arguments:
+            arguments.append("--skipupdate")
+        arguments.append(READY_ARGUMENT + fingerprint)
+        os.execv(python, arguments)

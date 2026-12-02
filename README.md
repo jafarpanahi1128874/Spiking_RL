@@ -23,9 +23,9 @@ no longer needed.
 The installer creates `.venv` if needed and installs the versions in
 `requirements-training.txt`. Repeated launches verify the installed versions and
 dependency graph locally. They install packages only when something is missing,
-incompatible, or newly added to the requirements. Training subprocesses reuse
-their parent's successful setup. Installation errors stop the launcher before
-training begins.
+incompatible, or newly added to the requirements. The launcher invokes the venv's
+Python directly without setting `VIRTUAL_ENV` or changing `PATH`. Installation
+errors stop the launcher before training begins.
 
 You can also prepare the environment separately:
 
@@ -69,7 +69,12 @@ ignored by Git. Changing repository/branch or deleting the record forces a new
 download; missing required files are repaired even if the commit is unchanged.
 
 Local `conf.json`, `.env`, and `studios.json` files, plus an existing file selected
-with `--config`, are preserved. Set `code_base_link=.` to disable GitHub updates,
+with `--config`, are preserved. The launchers do not create environment/config
+files or export settings into the process environment. Existing `.env` values are
+read into a local dictionary; inline `--forceconfig --config '<JSON>'` settings
+remain in memory and do not create or replace the input `conf.json`. The commit-ID
+cache and experiment output snapshots are still written as run records.
+Set `code_base_link=.` to disable GitHub updates,
 or pass `--skipupdate` to either launcher to run the local project without a
 GitHub check. Both also accept `--onlyupdate` to check/download without installing
 dependencies or training; help and instance-status commands skip GitHub checks.

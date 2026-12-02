@@ -23,6 +23,7 @@ class BootstrapTest(unittest.TestCase):
         for name in ("bootstrap.py", "install_dependencies.sh", "requirements-training.txt"):
             shutil.copyfile(ROOT / name, self.root / name)
         self.enterContext(patch("bootstrap.ROOT", self.root))
+        self.enterContext(patch("bootstrap._READY_FINGERPRINT", None))
         self.enterContext(patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True))
 
     def test_switches_interpreter_preserving_all_cli_arguments(self):
@@ -33,11 +34,14 @@ class BootstrapTest(unittest.TestCase):
             bootstrap.ensure_dependencies(self.root / arguments[0])
         install.assert_called_once_with(["bash", str(self.root / "install_dependencies.sh")], check=True)
         python = str(self.root / ".venv/bin/python")
-        restart.assert_called_once_with(python, [python, str(self.root / arguments[0]), *arguments[1:]])
-        self.assertEqual(os.environ["VIRTUAL_ENV"], str(self.root / ".venv"))
-        self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(self.root / ".venv/bin"))
+        restart.assert_called_once()
+        executable, restarted = restart.call_args.args
+        self.assertEqual(executable, python)
+        self.assertEqual(restarted[:-1], [python, str(self.root / arguments[0]), *arguments[1:]])
+        self.assertEqual(restarted[-1], bootstrap.READY_ARGUMENT + bootstrap._READY_FINGERPRINT)
+        self.assertEqual(dict(os.environ), {"PATH": "/usr/bin"})
 
-    def test_child_process_reuses_setup_but_requirements_changes_are_checked(self):
+    def test_same_process_reuses_setup_but_requirements_changes_are_checked(self):
         with patch.object(sys, "prefix", str(self.root / ".venv")), \
                 patch("bootstrap.subprocess.run") as install, patch("bootstrap.os.execv") as restart:
             bootstrap.ensure_dependencies(self.root / "run_experiments.py")
@@ -55,13 +59,34 @@ class BootstrapTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 bootstrap.ensure_dependencies(self.root / "run.py")
             restart.assert_not_called()
-            self.assertNotIn(bootstrap.READY_ENV, os.environ)
+            self.assertIsNone(bootstrap._READY_FINGERPRINT)
+            self.assertEqual(dict(os.environ), {"PATH": "/usr/bin"})
+
+    def test_ready_argument_is_consumed_without_mutating_environment(self):
+        with patch.object(sys, "prefix", str(self.root / ".venv")), \
+                patch("bootstrap.subprocess.run") as install:
+            bootstrap.ensure_dependencies(self.root / "run_experiments.py")
+            ready = bootstrap.READY_ARGUMENT + bootstrap._READY_FINGERPRINT
+            bootstrap._READY_FINGERPRINT = None
+            arguments = ["run_experiments.py", "--config", "config with spaces.json"]
+            with patch.object(sys, "argv", [*arguments, ready]):
+                bootstrap.ensure_dependencies(self.root / "run_experiments.py")
+                self.assertEqual(sys.argv, arguments)
+            self.assertEqual(install.call_count, 1)
+        self.assertEqual(dict(os.environ), {"PATH": "/usr/bin"})
+
+    def test_launcher_restart_skips_completed_github_check(self):
+        with patch.object(sys, "prefix", "/other/python"), \
+                patch.object(sys, "argv", ["run.py", "--forcenewrun"]), \
+                patch("bootstrap.subprocess.run"), patch("bootstrap.os.execv") as restart:
+            bootstrap.ensure_dependencies(self.root / "run.py", project_checked=True)
+        self.assertIn("--skipupdate", restart.call_args.args[1])
+        self.assertEqual(dict(os.environ), {"PATH": "/usr/bin"})
 
 
 class InstallerIntegrationTest(unittest.TestCase):
     def environment(self):
         environment = os.environ.copy()
-        environment.pop(bootstrap.READY_ENV, None)
         environment.update(UV_OFFLINE="true", PIP_NO_INDEX="1", MPLBACKEND="Agg",
                            MPLCONFIGDIR="/tmp/spiking-rl-matplotlib")
         return environment

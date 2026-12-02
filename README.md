@@ -58,10 +58,31 @@ code_base_link=owner/repository
 code_base_branch=main
 ```
 
-With `code_base_link` set, later launches also update the project before training.
-Use `python3 run.py --onlyupdate` to download without training, or `--skipupdate`
-to run an already downloaded project without updating. A fresh download requires
-network access to GitHub; dependency installation requires package index access.
+Both `run.py` and `run_experiments.py` check GitHub before dependency setup and
+training, using this repository's `main` branch by default. They share a local
+`.github-update.json` file containing the repository, branch, and last successfully
+downloaded commit ID. If that ID still matches GitHub and the required project
+files exist, they skip downloading the archive. Otherwise they download the exact
+commit, update both launchers, save the new ID after a successful installation,
+and restart the selected launcher with its original arguments. The record is
+ignored by Git. Changing repository/branch or deleting the record forces a new
+download; missing required files are repaired even if the commit is unchanged.
+
+Local `conf.json`, `.env`, and `studios.json` files, plus an existing file selected
+with `--config`, are preserved. Set `code_base_link=.` to disable GitHub updates,
+or pass `--skipupdate` to either launcher to run the local project without a
+GitHub check. Both also accept `--onlyupdate` to check/download without installing
+dependencies or training; help and instance-status commands skip GitHub checks.
+For example:
+
+```bash
+python3 run_experiments.py --onlyupdate
+python3 run_experiments.py --skipupdate --config conf.json
+```
+
+Normal launches require network access for the small GitHub commit check, even
+when the archive download is skipped. Dependency installation requires package
+index access when packages need installing.
 
 The elbow comparison configuration is in `confExamples/elbow_comparison.json`.
 Run the experiment with:
@@ -334,7 +355,7 @@ The scripts support custom environments as well; however, there are couple of po
 
 2. *models.py:* A file containing necessary calsses to define the network architectures. Currently SNNs (Spiking Neural Networks) and classic ANNs are supported.
 
-3. *run.py:* Tasked with running the *train.py* file with necessary arguments, acquired from *.env* and *conf.json* files. Another **VERY** important task of this file is to keep the entire repository up-to-date with the latest version of the code pointed in the `code_base_link` key of environment file. When running, checks to see if all packages are installed, then downloads and replaces the files with the latest version. If the *run.py* file has been changed as well, first it updates itself to the latest version in the repository, then restarts (Runs itself as a subprocess). I deployed this functionality to reduce the amount of effort required to keep the code base up-to-date in multiple servers. Running this file without any arguments, defaults to running *train.py*; however, if an argument is passed as well, it should be a file location to run instead of *train.py*. Also, if this file is ran with *"--forecenewrun"* flag, training will not continue from latest progress, regardless of *cong.json* file. There a re multiple ways to use this file which are explained below:
+3. *run.py:* Launches the selected PPO/DDQN trainer or experiment runner using *.env* and *conf.json*. Both launchers check GitHub's latest commit against `.github-update.json`, download changed project files before dependency setup, and restart to use the downloaded code. Local settings are preserved. Pass `--forcenewrun` to start a new run regardless of the config's resume setting. There are multiple ways to use this file:
     * Run the file stand alone using `python run.py`. This results in applying the latest version of the code to the repository and then running *train.py* with the arguments provided in *.env* and *conf.json* files.  
     Running the file with a `--forcenewrun` flag will force the training to start from scratch and not contunue the latest run (If "continue_run" is set to true in *conf.json* file), regardless of *conf.json* file.
     * Run the file with a `--forceconfig` flag which with doing so, the app will disregard all of the configs present  in the *conf.json* file. With passing the `--forceconfig` flag, the app expects you to pass the entire configuration as a JSON string with `--config <JSON string>` argument.

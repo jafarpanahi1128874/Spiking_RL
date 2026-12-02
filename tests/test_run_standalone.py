@@ -60,17 +60,17 @@ class StandaloneLauncherTest(unittest.TestCase):
         self.assertEqual(self.helpers.repository_settings(self.root),
                          ("another/repo", "feature/server"))
 
-    def test_archive_keeps_launcher_and_local_settings_and_downloads_nested_assets(self):
-        for name in ("run.py", "conf.json", ".env", "studios.json"):
+    def test_archive_keeps_local_settings_and_downloads_nested_assets(self):
+        for name in ("conf.json", ".env", "studios.json"):
             (self.root / name).write_text("local settings")
-        files = {name: "remote settings" for name in ("run.py", "conf.json", ".env", "studios.json")}
+        files = {name: "remote settings" for name in ("conf.json", ".env", "studios.json")}
         files["envs/elbow/assets/model.xml"] = "<model/>"
         with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(archive_bytes(files))) as fetch:
             result = self.helpers.download_repo_files("owner/repo", "feature/server", local_dir=self.root)
         self.assertIn("feature%2Fserver", fetch.call_args.args[0])
         self.assertEqual(result["downloaded"], ["envs/elbow/assets/model.xml"])
         self.assertEqual((self.root / "envs/elbow/assets/model.xml").read_text(), "<model/>")
-        for name in ("run.py", "conf.json", ".env", "studios.json"):
+        for name in ("conf.json", ".env", "studios.json"):
             self.assertEqual((self.root / name).read_text(), "local settings")
 
     def test_unsafe_archive_fails_before_replacing_existing_files(self):
@@ -93,20 +93,100 @@ class StandaloneLauncherTest(unittest.TestCase):
                     self.helpers.download_repo_files("owner/repo", local_dir=self.root)
             self.assertFalse((Path(outside) / "model.xml").exists())
 
-    def test_fresh_download_uses_main_and_is_not_repeated_after_exec(self):
-        files = {name: "# downloaded" for name in self.helpers.BOOTSTRAP_FILES}
-        with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(archive_bytes(files))) as fetch:
-            self.assertTrue(self.helpers.ensure_project_files())
-            self.assertTrue(self.helpers.ensure_project_files())
-        fetch.assert_called_once()
-        self.assertIn("jafarpanahi1128874/Spiking_RL/zipball/main", fetch.call_args.args[0])
+    COMMIT = "a" * 40
+    NEXT_COMMIT = "b" * 40
 
-    def test_complete_project_needs_no_bootstrap_download(self):
+    def project_files(self):
+        return {name: "# downloaded" for name in self.helpers.BOOTSTRAP_FILES}
+
+    def commit_response(self, commit=None):
+        return io.BytesIO(json.dumps({"sha": commit or self.COMMIT}).encode())
+
+    def create_cached_project(self, commit=None):
         for name in self.helpers.BOOTSTRAP_FILES:
-            (self.root / name).touch()
-        with patch.object(self.helpers, "urlopen") as fetch:
+            (self.root / name).write_text("# local code")
+        state = {"repository": self.helpers.DEFAULT_REPOSITORY, "branch": "main",
+                 "commit": commit or self.COMMIT}
+        (self.root / self.helpers.UPDATE_STATE_FILE).write_text(json.dumps(state))
+        return state
+
+    def test_fresh_download_resolves_and_pins_commit_and_skips_interpreter_recheck(self):
+        responses = [self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))]
+        with patch.object(self.helpers, "urlopen", side_effect=responses) as fetch:
+            self.assertTrue(self.helpers.ensure_project_files())
             self.assertFalse(self.helpers.ensure_project_files())
-        fetch.assert_not_called()
+        self.assertEqual(fetch.call_count, 2)
+        self.assertTrue(fetch.call_args_list[0].args[0].endswith("/commits/main"))
+        self.assertTrue(fetch.call_args_list[1].args[0].endswith("/zipball/" + self.COMMIT))
+        state = json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())
+        self.assertEqual(state["commit"], self.COMMIT)
+
+    def test_unchanged_commit_only_checks_github_and_does_not_download(self):
+        self.create_cached_project()
+        with patch.object(self.helpers, "urlopen", return_value=self.commit_response()) as fetch:
+            self.assertFalse(self.helpers.ensure_project_files())
+        fetch.assert_called_once()
+        self.assertIn("/commits/main", fetch.call_args.args[0])
+        self.assertEqual((self.root / "models.py").read_text(), "# local code")
+
+    def test_changed_commit_downloads_exact_revision_and_replaces_both_launchers(self):
+        self.create_cached_project()
+        files = self.project_files()
+        files["run.py"] = "# new launcher"
+        files["run_experiments.py"] = "# new experiment runner"
+        with patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(self.NEXT_COMMIT), io.BytesIO(archive_bytes(files))
+        ]) as fetch:
+            self.assertTrue(self.helpers.ensure_project_files())
+        self.assertTrue(fetch.call_args.args[0].endswith("/zipball/" + self.NEXT_COMMIT))
+        self.assertEqual((self.root / "run.py").read_text(), "# new launcher")
+        self.assertEqual((self.root / "run_experiments.py").read_text(), "# new experiment runner")
+        self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())["commit"], self.NEXT_COMMIT)
+
+    def test_repository_and_branch_are_part_of_the_cache_key(self):
+        for environment in ({"code_base_link": "someone/fork"}, {"code_base_branch": "other"}):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):
+                self.create_cached_project()
+                with patch.object(self.helpers, "urlopen", side_effect=[
+                    self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
+                ]):
+                    self.assertTrue(self.helpers.ensure_project_files())
+                state = json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())
+                self.assertEqual(state["repository"], environment.get("code_base_link", self.helpers.DEFAULT_REPOSITORY))
+                self.assertEqual(state["branch"], environment.get("code_base_branch", "main"))
+
+    def test_missing_or_invalid_record_downloads_even_when_project_files_exist(self):
+        for content in (None, "invalid json", "null"):
+            with self.subTest(content=content):
+                self.create_cached_project()
+                state = self.root / self.helpers.UPDATE_STATE_FILE
+                if content is None:
+                    state.unlink()
+                else:
+                    state.write_text(content)
+                os.environ.pop(self.helpers.CHECKED_ENV, None)
+                with patch.object(self.helpers, "urlopen", side_effect=[
+                    self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
+                ]):
+                    self.assertTrue(self.helpers.ensure_project_files())
+
+    def test_missing_required_file_is_repaired_even_if_commit_matches(self):
+        self.create_cached_project()
+        (self.root / "models.py").unlink()
+        with patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
+        ]):
+            self.assertTrue(self.helpers.ensure_project_files())
+        self.assertTrue((self.root / "models.py").is_file())
+
+    def test_skipupdate_and_disabled_repository_do_not_contact_github(self):
+        self.create_cached_project()
+        for arguments, environment in ((["run.py", "--skipupdate"], {}),
+                                       (["run.py"], {"code_base_link": "."})):
+            with patch.object(sys, "argv", arguments), patch.dict(os.environ, environment, clear=True), \
+                    patch.object(self.helpers, "urlopen") as fetch:
+                self.assertFalse(self.helpers.ensure_project_files())
+                fetch.assert_not_called()
 
     def test_disabled_downloads_explain_missing_files(self):
         with patch.object(sys, "argv", ["run.py", "--skipupdate"]), patch.object(self.helpers, "urlopen") as fetch:
@@ -114,97 +194,138 @@ class StandaloneLauncherTest(unittest.TestCase):
                 self.helpers.ensure_project_files()
         fetch.assert_not_called()
 
-    def test_network_failure_and_incomplete_archive_stop_startup(self):
-        with patch.object(self.helpers, "urlopen", side_effect=OSError("network unavailable")):
-            with self.assertRaisesRegex(OSError, "network unavailable"):
-                self.helpers.ensure_project_files()
-        with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(archive_bytes({"README.md": "incomplete"}))):
-            with self.assertRaisesRegex(RuntimeError, "missing required project files"):
-                self.helpers.ensure_project_files()
+    def test_network_failure_and_invalid_commit_leave_record_unchanged(self):
+        state = self.create_cached_project()
+        for response in (OSError("network unavailable"), io.BytesIO(b'{"sha":"invalid"}')):
+            os.environ.pop(self.helpers.CHECKED_ENV, None)
+            with patch.object(self.helpers, "urlopen", side_effect=[response]):
+                with self.assertRaises((OSError, ValueError)):
+                    self.helpers.ensure_project_files()
+            self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text()), state)
 
-    def test_old_published_project_cannot_overwrite_current_training_code(self):
-        (self.root / "train_PPO.py").write_text("# current training code")
+    def test_incomplete_archive_does_not_replace_code_or_advance_commit(self):
+        state = self.create_cached_project()
         files = {"train_PPO.py": "# old training code", "models.py": "# old models"}
-        with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(archive_bytes(files))):
+        with patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(self.NEXT_COMMIT), io.BytesIO(archive_bytes(files))
+        ]):
             with self.assertRaisesRegex(RuntimeError, "Publish the matching project changes to GitHub"):
-                self.helpers.download_repo_files(
-                    "owner/repo", local_dir=self.root, required_files=self.helpers.BOOTSTRAP_FILES
-                )
-        self.assertEqual((self.root / "train_PPO.py").read_text(), "# current training code")
-        self.assertFalse((self.root / "models.py").exists())
+                self.helpers.ensure_project_files()
+        self.assertEqual((self.root / "train_PPO.py").read_text(), "# local code")
+        self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text()), state)
 
-    def test_unpublished_project_fails_even_if_missing_files_exist_locally(self):
-        for name in self.helpers.BOOTSTRAP_FILES:
-            (self.root / name).write_text("# current code")
-        files = {"train_PPO.py": "# old training code", "models.py": "# old models"}
-        with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(archive_bytes(files))):
-            with self.assertRaisesRegex(RuntimeError, "No local project files were replaced"):
-                self.helpers.download_repo_files(
-                    "owner/repo", local_dir=self.root, required_files=self.helpers.BOOTSTRAP_FILES
-                )
-        self.assertEqual((self.root / "train_PPO.py").read_text(), "# current code")
+    def test_failed_file_install_does_not_advance_commit(self):
+        state = self.create_cached_project()
+        with patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(self.NEXT_COMMIT), io.BytesIO(archive_bytes(self.project_files()))
+        ]), patch.object(self.helpers.shutil, "copyfileobj", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.helpers.ensure_project_files()
+        self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text()), state)
 
-    def test_self_update_restarts_with_the_original_arguments(self):
-        (self.root / "run.py").write_text("# old launcher\n")
-        arguments = ["run.py", "--forceconfig", "--config", '{"name": "new config"}']
-        with patch.object(self.helpers, "urlopen", return_value=io.BytesIO(b"# new launcher\n")), \
-                patch.object(self.helpers.os, "execv") as restart, patch.object(sys, "argv", arguments):
-            self.helpers.update_run_file("owner/repo")
-        restart.assert_called_once_with(sys.executable,
-                                       [sys.executable, str(self.root / "run.py"), *arguments[1:]])
-        self.assertEqual((self.root / "run.py").read_text(), "# new launcher\n")
+    def test_tracked_config_selected_on_command_line_is_preserved(self):
+        self.create_cached_project()
+        config = self.root / "confExamples/custom config.json"
+        config.parent.mkdir()
+        config.write_text('{"name":"local"}')
+        files = self.project_files()
+        files["confExamples/custom config.json"] = '{"name":"remote"}'
+        with patch.object(sys, "argv", ["run_experiments.py", "--config", str(config)]), \
+                patch.object(self.helpers, "urlopen", side_effect=[
+                    self.commit_response(self.NEXT_COMMIT), io.BytesIO(archive_bytes(files))
+                ]):
+            self.assertTrue(self.helpers.ensure_project_files())
+        self.assertEqual(json.loads(config.read_text()), {"name": "local"})
 
-    def launch_single_file(self, only_update):
+    def test_updated_launcher_restarts_original_entry_and_arguments(self):
+        entry = self.root / "run_experiments.py"
+        arguments = [str(entry), "--config", "config with spaces.json", "--forcenewrun"]
+        with patch.object(self.helpers, "ensure_project_files", return_value=True), \
+                patch.object(self.helpers.os, "execv", side_effect=SystemExit(0)) as restart, \
+                patch.object(sys, "argv", arguments):
+            with self.assertRaises(SystemExit):
+                self.helpers.prepare_launcher(entry)
+        restart.assert_called_once_with(sys.executable, [sys.executable, str(entry), *arguments[1:]])
+
+    def launch_project(self, entry_name, only_update):
         shutil.copyfile(ROOT / "run.py", self.root / "run.py")
-        files = {name: "# downloaded" for name in self.helpers.BOOTSTRAP_FILES}
+        if entry_name == "run_experiments.py":
+            shutil.copyfile(ROOT / entry_name, self.root / entry_name)
+        files = self.project_files()
+        files["run.py"] = (ROOT / "run.py").read_text()
         files["bootstrap.py"] = (
-            'from pathlib import Path\n'
+            'from pathlib import Path\nimport sys, types\n'
             'def ensure_dependencies(entry):\n'
             '    Path(entry).with_name("installer-called").touch()\n'
+            '    sys.modules["dotenv"] = types.ModuleType("dotenv")\n'
+            '    sys.modules["dotenv"].load_dotenv = lambda: None\n'
         )
         files["run_experiments.py"] = (
             'import json\nfrom pathlib import Path\n'
-            'def run_experiments(config, force_new=False):\n'
+            'def run_experiments(config, output_dir=None, force_new=False):\n'
             '    Path(__file__).with_name("observed.json").write_text(json.dumps(config))\n'
+            'if __name__ == "__main__":\n'
+            '    from run import prepare_launcher\n'
+            '    prepare_launcher(__file__)\n'
+            '    import argparse\n'
+            '    parser = argparse.ArgumentParser()\n'
+            '    parser.add_argument("--config", type=Path)\n'
+            '    args = parser.parse_args()\n'
+            '    run_experiments(json.loads(args.config.read_text()))\n'
         )
         archive = self.root / "repository.zip"
         archive.write_bytes(archive_bytes(files))
         config = {"experiments": {"seeds": [42]}, "name": "my server config"}
+        config_path = self.root / "config with spaces.json"
+        config_path.write_text(json.dumps(config))
         (self.root / "conf.json").write_text(json.dumps(config))
-        # -I -S disables site packages. Only the actual installer/trainer are
-        # stubbed; downloading, extraction and launcher dispatch execute normally.
-        wrapper = '''
-import io, runpy, sys, types, urllib.request
+        wrapper = r'''
+import io, json, runpy, sys, urllib.request
 from pathlib import Path
 root = Path(sys.argv[1])
+entry, mode = sys.argv[2:4]
 payload = (root / "repository.zip").read_bytes()
 def fetch(url, timeout):
-    print("ARCHIVE_REQUEST", url)
+    print("GITHUB_REQUEST", url, flush=True)
+    if "/commits/" in url:
+        return io.BytesIO(json.dumps({"sha": "a" * 40}).encode())
     return io.BytesIO(payload)
 urllib.request.urlopen = fetch
-if sys.argv[2] == "train":
-    for name in ("torch", "requests", "dotenv"):
-        sys.modules[name] = types.ModuleType(name)
-    sys.modules["dotenv"].load_dotenv = lambda: None
 sys.path.insert(0, str(root))
-sys.argv = [str(root / "run.py")] + (["--onlyupdate"] if sys.argv[2] == "update" else [])
+if mode == "update":
+    arguments = ["--onlyupdate"]
+elif entry == "run_experiments.py":
+    arguments = ["--config", str(root / "config with spaces.json")]
+else:
+    arguments = []
+sys.argv = [str(root / entry), *arguments]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
         result = subprocess.run([sys.executable, "-I", "-S", "-c", wrapper, str(self.root),
-                                 "update" if only_update else "train"],
+                                 entry_name, "update" if only_update else "train"],
                                 cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.count("ARCHIVE_REQUEST"), 1, result.stdout)
+        self.assertEqual(result.stdout.count("GITHUB_REQUEST"), 2, result.stdout)
         self.assertEqual(json.loads((self.root / "conf.json").read_text()), config)
+        self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())["commit"], self.COMMIT)
         return config
 
     def test_only_run_py_can_download_without_any_site_packages(self):
-        self.launch_single_file(only_update=True)
+        self.launch_project("run.py", only_update=True)
         self.assertTrue((self.root / "bootstrap.py").is_file())
         self.assertFalse((self.root / "installer-called").exists())
 
-    def test_single_file_installs_before_running_local_experiment_config(self):
-        config = self.launch_single_file(only_update=False)
+    def test_both_launchers_check_updates_before_installing_or_training(self):
+        self.launch_project("run_experiments.py", only_update=True)
+        self.assertFalse((self.root / "installer-called").exists())
+
+    def test_single_file_restarts_installs_and_dispatches_local_config(self):
+        config = self.launch_project("run.py", only_update=False)
+        self.assertTrue((self.root / "installer-called").exists())
+        self.assertEqual(json.loads((self.root / "observed.json").read_text()), config)
+
+    def test_experiment_entry_restarts_and_preserves_config_argument(self):
+        config = self.launch_project("run_experiments.py", only_update=False)
         self.assertTrue((self.root / "installer-called").exists())
         self.assertEqual(json.loads((self.root / "observed.json").read_text()), config)
 

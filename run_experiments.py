@@ -1,8 +1,8 @@
 """Run independent ANN/SNN trials in separate processes and checkpoint directories."""
 
 if __name__ == "__main__":
-    from bootstrap import ensure_dependencies
-    ensure_dependencies(__file__)
+    from run import prepare_launcher
+    prepare_launcher(__file__)
 
 import argparse
 import copy
@@ -197,5 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, default=ROOT / "conf.json")
     parser.add_argument("--output-dir", type=Path, help="Reuse this directory to resume the same experiment")
     parser.add_argument("--forcenewrun", action="store_true", help="Start a new experiment instead of automatically resuming")
+    parser.add_argument("--skipupdate", action="store_true", help="Run local project files without checking GitHub")
+    parser.add_argument("--onlyupdate", action="store_true", help="Check/download project updates without training")
     args = parser.parse_args()
     run_experiments(json.loads(args.config.read_text()), args.output_dir, force_new=args.forcenewrun)

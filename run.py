@@ -1,12 +1,16 @@
 # Runs training and can provision a fresh server from this file alone.
+from contextlib import contextmanager
 import io
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote
 from urllib.request import urlopen
 import zipfile
@@ -14,9 +18,12 @@ import zipfile
 
 DEFAULT_REPOSITORY = "jafarpanahi1128874/Spiking_RL"
 DEFAULT_BRANCH = "main"
+UPDATE_STATE_FILE = ".github-update.json"
+UPDATE_LOCK_FILE = ".github-update.lock"
+CHECKED_ENV = "SPIKING_RL_PROJECT_CHECKED"
 BOOTSTRAP_FILES = (
     "bootstrap.py", "install_dependencies.sh", "requirements-training.txt",
-    "run_experiments.py", "train_PPO.py", "train_DDQN.py", "models.py",
+    "run.py", "run_experiments.py", "train_PPO.py", "train_DDQN.py", "models.py",
 )
 
 
@@ -37,34 +44,47 @@ def repository_settings(root):
     )
 
 
-def download_repo_files(repo_name, branch=DEFAULT_BRANCH, exclude_files=None, local_dir=None,
-                        required_files=()):
-    """Download one repository archive without Git or third-party packages.
-
-    Keep local configuration and the launcher; reject paths outside the project.
-    """
+def validate_repository(repo_name):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_name):
         raise ValueError("code_base_link must be a GitHub owner/repository")
+
+
+def latest_commit(repo_name, branch):
+    """Resolve the branch once, then use its immutable SHA for the archive."""
+    validate_repository(repo_name)
+    url = f"https://api.github.com/repos/{repo_name}/commits/{quote(branch, safe='')}"
+    with urlopen(url, timeout=60) as response:
+        commit = json.load(response).get("sha", "")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("GitHub did not return a valid commit ID")
+    return commit
+
+
+def download_repo_files(repo_name, branch=DEFAULT_BRANCH, exclude_files=None, local_dir=None,
+                        required_files=()):
+    """Stage a repository archive, validate it, then install its files."""
+    validate_repository(repo_name)
     root = Path(local_dir or repo_name.split("/")[-1]).resolve()
-    excluded = {"run.py", "conf.json", ".env", "studios.json"}
+    excluded = {"conf.json", ".env", "studios.json", UPDATE_STATE_FILE, UPDATE_LOCK_FILE}
     excluded.update(exclude_files or ())
     url = f"https://api.github.com/repos/{repo_name}/zipball/{quote(branch, safe='')}"
     print(f"Downloading {repo_name} ({branch})...", flush=True)
     with urlopen(url, timeout=60) as response:
         payload = response.read()
     results = {"downloaded": [], "skipped": [], "errors": [], "total_files": 0}
-    # Stage and validate the whole archive before replacing any project files.
     with zipfile.ZipFile(io.BytesIO(payload)) as archive, tempfile.TemporaryDirectory() as staging:
         files = []
+        available = set()
         for member in archive.infolist():
             path = PurePosixPath(member.filename)
             if path.is_absolute() or ".." in path.parts or "\\" in member.filename:
                 raise ValueError(f"Unsafe repository path: {member.filename}")
             if member.is_dir() or len(path.parts) < 2:
                 continue
-            relative = Path(*path.parts[1:])  # GitHub archives have one enclosing folder.
+            relative = Path(*path.parts[1:])
+            available.add(relative.as_posix())
             results["total_files"] += 1
-            if (relative.name in excluded or
+            if (relative.name in excluded or relative.as_posix() in excluded or
                     any(part in (".git", ".venv") for part in relative.parts)):
                 results["skipped"].append(relative.as_posix())
                 continue
@@ -73,11 +93,11 @@ def download_repo_files(repo_name, branch=DEFAULT_BRANCH, exclude_files=None, lo
                 raise ValueError(f"Repository path escapes project: {relative}")
             staged = Path(staging) / relative
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_bytes(archive.read(member))
+            content = archive.read(member)
+            if relative.suffix == ".py":
+                compile(content, str(relative), "exec")
+            staged.write_bytes(content)
             files.append((relative, staged, destination))
-        if not files:
-            raise ValueError("Repository archive contains no project files")
-        available = {relative.as_posix() for relative, _, _ in files}
         missing = [name for name in required_files if name not in available]
         if missing:
             raise RuntimeError(
@@ -86,69 +106,103 @@ def download_repo_files(repo_name, branch=DEFAULT_BRANCH, exclude_files=None, lo
                 "or set code_base_branch to a revision containing them. "
                 "No local project files were replaced."
             )
+        if not files:
+            raise ValueError("Repository archive contains no project files")
         for relative, staged, destination in files:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(staged, destination)
+            # Replace each file atomically so a failed copy cannot truncate code.
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                try:
+                    with staged.open("rb") as source:
+                        shutil.copyfileobj(source, temporary)
+                    temporary.close()
+                    os.replace(temporary_path, destination)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
             results["downloaded"].append(relative.as_posix())
     print(f"Downloaded {len(results['downloaded'])} project files.", flush=True)
     return results
 
 
-def ensure_project_files():
-    """Fetch the project before importing its installer on a fresh server."""
-    root = Path(__file__).resolve().parent
+@contextmanager
+def project_update_lock(root):
+    """Serialize launchers sharing this folder and its commit record."""
+    with (root / UPDATE_LOCK_FILE).open("a") as lock:
+        if os.name != "nt":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def selected_config(root):
+    """Keep an existing --config file even when it is a tracked example."""
+    if "--config" in sys.argv:
+        index = sys.argv.index("--config") + 1
+        if index < len(sys.argv):
+            try:
+                path = Path(sys.argv[index]).resolve()
+                if path.is_file() and path.is_relative_to(root):
+                    return [path.relative_to(root).as_posix()]
+            except (OSError, ValueError):
+                pass  # The legacy launcher also accepts inline JSON after --config.
+    return []
+
+
+def ensure_project_files(entry_file=None):
+    """Update only when the saved repository/ref/SHA differs or files are missing."""
+    root = Path(entry_file or __file__).resolve().parent
     marker = f"{os.getpid()}:{root}"
-    if os.environ.get("SPIKING_RL_PROJECT_DOWNLOADED") == marker:
-        return True  # A dependency-setup exec keeps the same process ID.
-    missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
-    if not missing:
-        return False
+    if os.environ.get(CHECKED_ENV) == marker:
+        return False  # Interpreter restarts keep the same process ID.
     repository, branch = repository_settings(root)
-    if "--skipupdate" in sys.argv or repository in ("", "."):
-        raise RuntimeError(
-            "Project files are missing: " + ", ".join(missing) +
-            ". Allow downloads and set code_base_link to a GitHub owner/repository."
-        )
-    download_repo_files(repository, branch, local_dir=root, required_files=BOOTSTRAP_FILES)
     missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
-    if missing:
-        raise RuntimeError("Downloaded repository is missing required files: " + ", ".join(missing))
-    os.environ["SPIKING_RL_PROJECT_DOWNLOADED"] = marker
-    return True
-
-
-def update_run_file(repo_name, branch=DEFAULT_BRANCH):
-    """Replace the launcher and restart once all other project files are ready."""
-    current = Path(__file__).resolve()
-    url = f"https://raw.githubusercontent.com/{repo_name}/{quote(branch, safe='')}/run.py"
-    with urlopen(url, timeout=60) as response:
-        content = response.read()
-    if content == current.read_bytes():
-        print("run.py is already up to date.")
+    skip = any(flag in sys.argv for flag in ("--skipupdate", "--help", "-h", "--onlyshowrunninginstances"))
+    if skip or repository in ("", "."):
+        if missing:
+            raise RuntimeError(
+                "Project files are missing: " + ", ".join(missing) +
+                ". Allow downloads and set code_base_link to a GitHub owner/repository."
+            )
         return False
-    compile(content, str(current), "exec")
-    temporary = current.with_suffix(".py.tmp")
-    temporary.write_bytes(content)
-    os.replace(temporary, current)
-    print("run.py updated. Restarting...", flush=True)
-    os.execv(sys.executable, [sys.executable, str(current), *sys.argv[1:]])
+    with project_update_lock(root):
+        commit = latest_commit(repository, branch)
+        state = {"repository": repository, "branch": branch, "commit": commit}
+        state_path = root / UPDATE_STATE_FILE
+        try:
+            saved = json.loads(state_path.read_text())
+        except (OSError, ValueError):
+            saved = None
+        missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
+        if saved == state and not missing:
+            print(f"Project is up to date ({commit[:12]}). Skipping download.", flush=True)
+            updated = False
+        else:
+            download_repo_files(repository, commit, local_dir=root,
+                                required_files=BOOTSTRAP_FILES, exclude_files=selected_config(root))
+            temporary = state_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(state, indent=2) + "\n")
+            os.replace(temporary, state_path)
+            updated = True
+    os.environ[CHECKED_ENV] = marker
+    return updated
 
 
-if __name__ == "__main__":
+def prepare_launcher(entry_file):
+    """Update before dependencies/imports and restart into the downloaded code."""
     try:
-        _project_downloaded = ensure_project_files()
+        updated = ensure_project_files(entry_file)
     except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
         sys.exit(f"Cannot prepare project: {error}")
-    if _project_downloaded and "--onlyupdate" in sys.argv:
-        print("Only updated codebase. Skipping training...")
+    if "--onlyupdate" in sys.argv:
+        print("Project update checked. Skipping training...")
         sys.exit(0)
+    if updated:
+        print("Restarting with the downloaded project...", flush=True)
+        os.execv(sys.executable, [sys.executable, str(Path(entry_file).resolve()), *sys.argv[1:]])
     from bootstrap import ensure_dependencies
-    ensure_dependencies(__file__)
-else:
-    _project_downloaded = False
+    ensure_dependencies(entry_file)
 
-import subprocess, time, json, torch, requests
-from dotenv import load_dotenv
 
 def isValidPath(string):
     """
@@ -169,6 +223,8 @@ def isValidPath(string):
         return False
 
 def sendTelegramMessage(bot_token, chat_id, message):
+    import requests
+
     try:
         if bot_token and chat_id:
             """Send a message to a Telegram user/chat"""
@@ -210,265 +266,255 @@ def countRunningInstances():
     except Exception:
         return 0
 
-load_dotenv()
-if "--onlyshowrunninginstances" in sys.argv:
-    print(f"Running instances for {os.getenv('session_name')}: {countRunningInstances()}")
-    exit()
+def main():
+    from dotenv import load_dotenv
 
-if(0 < countRunningInstances() and "--forcemultipleruns" not in sys.argv):
-    print("Another run is already in progress. Terminating this run.")
-    exit()
+    load_dotenv()
+    if "--onlyshowrunninginstances" in sys.argv:
+        print(f"Running instances for {os.getenv('session_name')}: {countRunningInstances()}")
+        sys.exit(0)
 
-# Before everything, update to the latest codebase
-if os.getenv("code_base_link") not in (".", "", None) and "--skipupdate" not in sys.argv and not _project_downloaded:
-    try:
-        print("Updating codebase...")
-        repository, branch = repository_settings(Path(__file__).resolve().parent)
-        download_repo_files(repository, branch, local_dir=Path(__file__).resolve().parent,
-                            required_files=BOOTSTRAP_FILES)
-        # Updated requirements must be installed before training imports them.
-        os.environ["SPIKING_RL_PROJECT_DOWNLOADED"] = f"{os.getpid()}:{Path(__file__).resolve().parent}"
-        if not update_run_file(repository, branch):
-            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
-    except Exception as e:
-        sys.exit(f"Error updating codebase: {e}")
+    if(0 < countRunningInstances() and "--forcemultipleruns" not in sys.argv):
+        print("Another run is already in progress. Terminating this run.")
+        sys.exit(0)
 
-if "--onlyupdate" in sys.argv:
-    print("Only updated codebase. Skipping training...")
-    exit()
+    # Check to see if any new arguments were passed
+    forceNewRun = False
+    if "--forcenewrun" in sys.argv:
+        forceNewRun = True
+        sys.argv.remove("--forcenewrun")
 
-# Check to see if any new arguments were passed
-forceNewRun = False
-if "--forcenewrun" in sys.argv:
-    forceNewRun = True
-    sys.argv.remove("--forcenewrun")
+    monitorInstances = False
+    if "--monitorinstances" in sys.argv:
+        monitorInstances = True
+        sys.argv.remove("--monitorinstances")
 
-monitorInstances = False
-if "--monitorinstances" in sys.argv:
-    monitorInstances = True
-    sys.argv.remove("--monitorinstances")
+    # Check to see if new parameters are forced, if not, default to conf.json file
+    if "--forceconfig" in sys.argv:
+        print("Forcing new configuration...")
 
-# Check to see if new parameters are forced, if not, default to conf.json file
-if "--forceconfig" in sys.argv:
-    print("Forcing new configuration...")
+        if "--config" in sys.argv:
+            configIndex = sys.argv.index("--config")
+            configString = sys.argv[configIndex + 1]
 
-    if "--config" in sys.argv:
-        configIndex = sys.argv.index("--config")
-        configString = sys.argv[configIndex + 1]
-
-        try:
-            data = json.loads(configString)
-        except Exception as e:
-            raise Exception("Invalid JSON format in --config parameter. Configuration should be passed exactly after --config flag. Error: " + e.__str__())
+            try:
+                data = json.loads(configString)
+            except Exception as e:
+                raise Exception("Invalid JSON format in --config parameter. Configuration should be passed exactly after --config flag. Error: " + e.__str__())
+        else:
+            raise Exception("Expected --config when --forceconfig is passed")
     else:
-        raise Exception("Expected --config when --forceconfig is passed")
-else:
-    # Open and read run configuration
-    assert os.path.exists("conf.json"), "conf.json file doesn't exist"
-    try:
-        with open('conf.json', 'r') as file:
-            data = json.load(file)
-    except Exception:
-        raise Exception("Error reading conf.json file. Please check the file format.")
-# print(json.dumps(data))
-# exit()
-# Independent experiments use separate run folders and per-trial completion state.
-if data.get("experiments"):
-    from run_experiments import run_experiments
-
-    run_experiments(data, force_new=forceNewRun)
-    sys.exit(0)
-
-# Choose script path based on algorithm
-if data["algorithm"] == "PPO":
-    scriptPath = "./train_PPO.py"
-elif data["algorithm"] == "DDQN":
-    scriptPath = "./train_DDQN.py"
-else:
-    raise ValueError(f"Unknown algorithm specified in conf.json: {data['algorithm']}")
-
-startTime = time.time()
-endTime = startTime + data["train_max_time"]  # 3.5 hours
-maxRunTime = data["max_run_time"]
-
-if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
-    _msg = f"Training started for session {os.getenv('session_name')}"
-    if monitorInstances:
-        _cnt = countRunningInstances()
-        _msg = _msg + f" | run.py instances: {_cnt}"
-    sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _msg)
-
-# Replace the conf.json contents with the new parameters
-if "--forceconfig" in sys.argv:
-    with open("conf.json", 'w') as f:
-        json.dump(data, f, indent=4)
-
-argsDict = {} # Save the runs argument
-trainingEpoch = 1
-while time.time() < endTime:
-    # Check for "finished" value in the config file
-    with open('conf.json', 'r') as file:
-        _updatedJson = json.load(file)
-        if not "finished" in _updatedJson:
-            print("Finished key not found in conf.json. Please check the file format.")
-            break
-
-        if _updatedJson["finished"]:
-            print("The config has been marked as finished. Exiting...")
-            sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), f" {os.getenv('session_name')} | The config has been marked as finished. Exiting...")
-            break
-
-    # Run parameters
-    if monitorInstances:
+        # Open and read run configuration
+        assert os.path.exists("conf.json"), "conf.json file doesn't exist"
         try:
-            _cnt = countRunningInstances()
-            print(f"[monitor] {os.getenv('session_name')}: run.py instances: {_cnt}")
+            with open('conf.json', 'r') as file:
+                data = json.load(file)
         except Exception:
-            pass
-    if data["algorithm"] == "DDQN":
-        argsDict = {
-            "name": data["name"],
-            "env": data["env"],
-            "env_options": data["env_options"],
-            "algorithm": data["algorithm"],
-            "algorithm_options": data["algorithm_options"],
-            "network": data["network"],
-            "network_options": data["network_options"],
-            "continue_run": data["continue_run"], # If --forcenewrun was passed, override config
-            "agents": data["agents"],
-            "extra_info": data["extra_info"],
-            "max_run_time": data["max_run_time"], # In seconds
-            "stop_learning_at_win_percent": data["stop_learning_at_win_percent"],
-            "upload_to_cloud": data["upload_to_cloud"],
-            "local_backup": data["local_backup"],
-            "debug": data["debug"],
-            "train_finish_timestamp": endTime,
-            "stop_condition": data["stop_condition"],
-            "finished": data["finished"]
-        }
-    elif  data["algorithm"] == "PPO":
-        argsDict = {
-            "name": data["name"],
-            "env": data["env"],
-            "env_options": data["env_options"],
-            "algorithm": data["algorithm"],
-            "algorithm_options": data["algorithm_options"],
-            "network_actor": data["network_actor"],
-            "network_actor_options": data["network_actor_options"],
-            "network_critic": data["network_critic"],
-            "network_critic_options": data["network_critic_options"],
-            "continue_run": data["continue_run"], # If --forcenewrun was passed, override config
-            "agents": data["agents"],
-            "extra_info": data["extra_info"],
-            "max_run_time": data["max_run_time"], # In seconds
-            "stop_learning_at_win_percent": data["stop_learning_at_win_percent"],
-            "upload_to_cloud": data["upload_to_cloud"],
-            "local_backup": data["local_backup"],
-            "debug": data["debug"],
-            "train_finish_timestamp": endTime,
-            "stop_condition": data["stop_condition"],
-            "finished": data["finished"]
-        }
+            raise Exception("Error reading conf.json file. Please check the file format.")
+    # print(json.dumps(data))
+    # exit()
+    # Independent experiments use separate run folders and per-trial completion state.
+    if data.get("experiments"):
+        from run_experiments import run_experiments
+
+        run_experiments(data, force_new=forceNewRun)
+        sys.exit(0)
+
+    # Choose script path based on algorithm
+    if data["algorithm"] == "PPO":
+        scriptPath = "./train_PPO.py"
+    elif data["algorithm"] == "DDQN":
+        scriptPath = "./train_DDQN.py"
     else:
         raise ValueError(f"Unknown algorithm specified in conf.json: {data['algorithm']}")
 
-    argsDict["seed"] = data.get("seed", 0)
+    startTime = time.time()
+    endTime = startTime + data["train_max_time"]  # 3.5 hours
+    maxRunTime = data["max_run_time"]
 
-    # Override continue_run if needed
-    if forceNewRun:
-        argsDict["continue_run"] = False
+    if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
+        _msg = f"Training started for session {os.getenv('session_name')}"
+        if monitorInstances:
+            _cnt = countRunningInstances()
+            _msg = _msg + f" | run.py instances: {_cnt}"
+        sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _msg)
 
-    # For passing the args to the script
-    scriptArgs = []
-    for name, value in argsDict.items():
-        if name == "continue_run":
-            scriptArgs.extend([f"--continue_run"]) if value else None
-            continue
-        
-        if name == "upload_to_cloud":
-            scriptArgs.extend([f"--upload_to_cloud"]) if value else None
-            continue
-        
-        if name == "local_backup":
-            scriptArgs.extend([f"--local_backup"]) if value else None
-            continue
-        
-        if name == "debug":
-            scriptArgs.extend([f"--debug"]) if value else None
-            continue
-        
-        if name == "env_options":
-            scriptArgs.extend([f"--env_options", json.dumps(value)])
-            continue
-        
-        if name == "algorithm_options":
-            scriptArgs.extend([f"--algorithm_options", json.dumps(value)])
-            continue
-        
-        if name == "network_options":
-            scriptArgs.extend([f"--network_options", json.dumps(value)])
-            continue
-        
-        if name == "network_actor_options":
-            scriptArgs.extend([f"--network_actor_options", json.dumps(value)])
-            continue
-        
-        if name == "network_critic_options":
-            scriptArgs.extend([f"--network_critic_options", json.dumps(value)])
-            continue
-        
-        if name == "stop_condition":
-            scriptArgs.extend([f"--stop_condition", json.dumps(value)])
-            continue
-
-        if name == "finished":
-            scriptArgs.extend([f"--finished"]) if value else None
-            continue
-        
-        scriptArgs.extend([f"--{name}", str(value)])
-
+    # Replace the conf.json contents with the new parameters
     if "--forceconfig" in sys.argv:
-        scriptArgs.extend([f"--forcedconfig", json.dumps(data)])
-    
-    venvPath = sys.executable
+        with open("conf.json", 'w') as f:
+            json.dump(data, f, indent=4)
 
-    command = [venvPath, scriptPath] + scriptArgs
-    
-    try:
-        # Set environment to force unbuffered output
-        env = os.environ.copy()
-        env['PYTHONUNBUFFERED'] = '1'
+    argsDict = {} # Save the runs argument
+    trainingEpoch = 1
+    while time.time() < endTime:
+        # Check for "finished" value in the config file
+        with open('conf.json', 'r') as file:
+            _updatedJson = json.load(file)
+            if not "finished" in _updatedJson:
+                print("Finished key not found in conf.json. Please check the file format.")
+                break
+
+            if _updatedJson["finished"]:
+                print("The config has been marked as finished. Exiting...")
+                sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), f" {os.getenv('session_name')} | The config has been marked as finished. Exiting...")
+                break
+
+        # Run parameters
+        if monitorInstances:
+            try:
+                _cnt = countRunningInstances()
+                print(f"[monitor] {os.getenv('session_name')}: run.py instances: {_cnt}")
+            except Exception:
+                pass
+        if data["algorithm"] == "DDQN":
+            argsDict = {
+                "name": data["name"],
+                "env": data["env"],
+                "env_options": data["env_options"],
+                "algorithm": data["algorithm"],
+                "algorithm_options": data["algorithm_options"],
+                "network": data["network"],
+                "network_options": data["network_options"],
+                "continue_run": data["continue_run"], # If --forcenewrun was passed, override config
+                "agents": data["agents"],
+                "extra_info": data["extra_info"],
+                "max_run_time": data["max_run_time"], # In seconds
+                "stop_learning_at_win_percent": data["stop_learning_at_win_percent"],
+                "upload_to_cloud": data["upload_to_cloud"],
+                "local_backup": data["local_backup"],
+                "debug": data["debug"],
+                "train_finish_timestamp": endTime,
+                "stop_condition": data["stop_condition"],
+                "finished": data["finished"]
+            }
+        elif  data["algorithm"] == "PPO":
+            argsDict = {
+                "name": data["name"],
+                "env": data["env"],
+                "env_options": data["env_options"],
+                "algorithm": data["algorithm"],
+                "algorithm_options": data["algorithm_options"],
+                "network_actor": data["network_actor"],
+                "network_actor_options": data["network_actor_options"],
+                "network_critic": data["network_critic"],
+                "network_critic_options": data["network_critic_options"],
+                "continue_run": data["continue_run"], # If --forcenewrun was passed, override config
+                "agents": data["agents"],
+                "extra_info": data["extra_info"],
+                "max_run_time": data["max_run_time"], # In seconds
+                "stop_learning_at_win_percent": data["stop_learning_at_win_percent"],
+                "upload_to_cloud": data["upload_to_cloud"],
+                "local_backup": data["local_backup"],
+                "debug": data["debug"],
+                "train_finish_timestamp": endTime,
+                "stop_condition": data["stop_condition"],
+                "finished": data["finished"]
+            }
+        else:
+            raise ValueError(f"Unknown algorithm specified in conf.json: {data['algorithm']}")
+
+        argsDict["seed"] = data.get("seed", 0)
+
+        # Override continue_run if needed
+        if forceNewRun:
+            argsDict["continue_run"] = False
+
+        # For passing the args to the script
+        scriptArgs = []
+        for name, value in argsDict.items():
+            if name == "continue_run":
+                scriptArgs.extend([f"--continue_run"]) if value else None
+                continue
         
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,  # Merge stderr with stdout
-            text=True,
-            bufsize=0,
-            universal_newlines=True,
-            env=env
-        )
+            if name == "upload_to_cloud":
+                scriptArgs.extend([f"--upload_to_cloud"]) if value else None
+                continue
+        
+            if name == "local_backup":
+                scriptArgs.extend([f"--local_backup"]) if value else None
+                continue
+        
+            if name == "debug":
+                scriptArgs.extend([f"--debug"]) if value else None
+                continue
+        
+            if name == "env_options":
+                scriptArgs.extend([f"--env_options", json.dumps(value)])
+                continue
+        
+            if name == "algorithm_options":
+                scriptArgs.extend([f"--algorithm_options", json.dumps(value)])
+                continue
+        
+            if name == "network_options":
+                scriptArgs.extend([f"--network_options", json.dumps(value)])
+                continue
+        
+            if name == "network_actor_options":
+                scriptArgs.extend([f"--network_actor_options", json.dumps(value)])
+                continue
+        
+            if name == "network_critic_options":
+                scriptArgs.extend([f"--network_critic_options", json.dumps(value)])
+                continue
+        
+            if name == "stop_condition":
+                scriptArgs.extend([f"--stop_condition", json.dumps(value)])
+                continue
 
-        # Read output line by line in real-time
-        for i, line in enumerate(iter(process.stdout.readline, '')):
-            print(line, end='', flush=True)
+            if name == "finished":
+                scriptArgs.extend([f"--finished"]) if value else None
+                continue
+        
+            scriptArgs.extend([f"--{name}", str(value)])
+
+        if "--forceconfig" in sys.argv:
+            scriptArgs.extend([f"--forcedconfig", json.dumps(data)])
+    
+        venvPath = sys.executable
+
+        command = [venvPath, scriptPath] + scriptArgs
+    
+        try:
+            # Set environment to force unbuffered output
+            env = os.environ.copy()
+            env['PYTHONUNBUFFERED'] = '1'
+        
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,  # Merge stderr with stdout
+                text=True,
+                bufsize=0,
+                universal_newlines=True,
+                env=env
+            )
+
+            # Read output line by line in real-time
+            for i, line in enumerate(iter(process.stdout.readline, '')):
+                print(line, end='', flush=True)
             
-        process.wait()
+            process.wait()
         
-        if process.returncode != 0:
-            print(f"Script failed with return code {process.returncode}")
-    except FileNotFoundError:
-        print(f"Virtual environment Python or script not found. Check paths: {venvPath}, {scriptPath}")
-    except Exception as e:
-        print(f"Error running script: {e}")
+            if process.returncode != 0:
+                print(f"Script failed with return code {process.returncode}")
+        except FileNotFoundError:
+            print(f"Virtual environment Python or script not found. Check paths: {venvPath}, {scriptPath}")
+        except Exception as e:
+            print(f"Error running script: {e}")
     
-    trainingEpoch += 1
+        trainingEpoch += 1
 
-if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
-    _end_msg = f"Training finished for session {os.getenv('session_name')}. Took {((time.time() - startTime)/3600):.2f} hours."
-    if monitorInstances:
-        _cnt = countRunningInstances()
-        _end_msg = _end_msg + f" | run.py instances: {_cnt}"
-    sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _end_msg)
+    if(os.getenv("telegram_chat_id") and os.getenv("telegram_bot_token") and os.getenv("telegram_bot_token") != "."):
+        _end_msg = f"Training finished for session {os.getenv('session_name')}. Took {((time.time() - startTime)/3600):.2f} hours."
+        if monitorInstances:
+            _cnt = countRunningInstances()
+            _end_msg = _end_msg + f" | run.py instances: {_cnt}"
+        sendTelegramMessage(os.getenv("telegram_bot_token"), os.getenv("telegram_chat_id"), _end_msg)
 
-print(f"Reached the maximum run time. Trained {trainingEpoch} epochs")
+    print(f"Reached the maximum run time. Trained {trainingEpoch} epochs")
+
+
+if __name__ == "__main__":
+    prepare_launcher(__file__)
+    main()

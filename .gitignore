@@ -6,6 +6,9 @@ analysis
 __pycache__
 .venv/
 .dependency-install.lock
+.github-update.json
+.github-update.json.tmp
+.github-update.lock
 conf.json
 runs_data/*
 studios.json

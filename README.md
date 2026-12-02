@@ -39,6 +39,30 @@ environment. `requirements-training.txt` selects CPU PyTorch, matching the curre
 PPO trainer, and MyoSuite 2.x with its compatible Gymnasium and MuJoCo versions.
 These replace the older full-machine `requirements.txt` export for this experiment.
 
+To start on another server without cloning, copy just `run.py` and your
+`conf.json` into an empty folder, then run `python3 run.py` there. The launcher
+downloads the project from `jafarpanahi1128874/Spiking_RL` on `main` using only
+Python's standard library, then installs dependencies and starts your config.
+Local `conf.json`, `.env`, and `studios.json` files are preserved during downloads.
+The server still needs the setup prerequisites listed above.
+Publish the matching project changes to the selected GitHub repository and branch
+before copying the launcher. The archive must include `bootstrap.py`,
+`install_dependencies.sh`, `requirements-training.txt`, and `run_experiments.py`;
+the launcher rejects an incomplete version before replacing any local files.
+
+To use a fork or another branch, place these optional settings in `.env` beside
+`run.py` (environment variables take precedence):
+
+```dotenv
+code_base_link=owner/repository
+code_base_branch=main
+```
+
+With `code_base_link` set, later launches also update the project before training.
+Use `python3 run.py --onlyupdate` to download without training, or `--skipupdate`
+to run an already downloaded project without updating. A fresh download requires
+network access to GitHub; dependency installation requires package index access.
+
 The elbow comparison configuration is in `confExamples/elbow_comparison.json`.
 Run the experiment with:
 

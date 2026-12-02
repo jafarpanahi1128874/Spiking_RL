@@ -1,181 +1,154 @@
-# Runs the training script with desired parameters
-if __name__ == "__main__":
-    from bootstrap import ensure_dependencies
-    ensure_dependencies(__file__)
+# Runs training and can provision a fresh server from this file alone.
+import io
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+from urllib.parse import quote
+from urllib.request import urlopen
+import zipfile
 
-import subprocess, os, time, sys, json, torch, requests, base64
-from dotenv import load_dotenv
-from urllib.parse import urlparse
 
-def download_repo_files(repo_name, branch='main', exclude_files=None, local_dir=None):
+DEFAULT_REPOSITORY = "jafarpanahi1128874/Spiking_RL"
+DEFAULT_BRANCH = "main"
+BOOTSTRAP_FILES = (
+    "bootstrap.py", "install_dependencies.sh", "requirements-training.txt",
+    "run_experiments.py", "train_PPO.py", "train_DDQN.py", "models.py",
+)
+
+
+def repository_settings(root):
+    """Read download settings before python-dotenv or any packages exist."""
+    settings = {}
+    env_file = Path(root) / ".env"
+    if env_file.is_file():
+        for line in env_file.read_text().splitlines():
+            key, separator, value = line.strip().removeprefix("export ").partition("=")
+            key = key.strip()
+            if separator and key in ("code_base_link", "code_base_branch"):
+                values = shlex.split(value, comments=True)
+                settings[key] = os.path.expandvars(values[0]) if values else ""
+    return (
+        os.environ.get("code_base_link", settings.get("code_base_link", DEFAULT_REPOSITORY)),
+        os.environ.get("code_base_branch", settings.get("code_base_branch", DEFAULT_BRANCH)),
+    )
+
+
+def download_repo_files(repo_name, branch=DEFAULT_BRANCH, exclude_files=None, local_dir=None,
+                        required_files=()):
+    """Download one repository archive without Git or third-party packages.
+
+    Keep local configuration and the launcher; reject paths outside the project.
     """
-    Downloads files from a GitHub repository one by one (excluding specified files).
-    
-    Args:
-        repo_name (str): Repository name in format 'owner/repo' (e.g., 'octocat/Hello-World')
-        branch (str): Branch name to download from (default: 'main')
-        exclude_files (list): List of filenames to exclude (default: ['run.py'])
-        local_dir (str): Local directory to save files (default: repo name)
-    
-    Returns:
-        dict: Summary of download results
-    """
-    if exclude_files is None:
-        exclude_files = ['run.py']
-    
-    if local_dir is None:
-        local_dir = repo_name.split('/')[-1]
-    
-    # Create local directory if it doesn't exist
-    os.makedirs(local_dir, exist_ok=True)
-    
-    # GitHub API URLs
-    api_base = f"https://api.github.com/repos/{repo_name}"
-    tree_url = f"{api_base}/git/trees/{branch}?recursive=1"
-    
-    results = {
-        'downloaded': [],
-        'skipped': [],
-        'errors': [],
-        'total_files': 0
-    }
-    
-    try:
-        # Get repository tree
-        print(f"Fetching repository tree for {repo_name}...")
-        tree_response = requests.get(tree_url)
-        tree_response.raise_for_status()
-        tree_data = tree_response.json()
-        
-        if 'tree' not in tree_data:
-            raise Exception("Repository tree not found. Check if repo exists and is public.")
-        
-        files = [item for item in tree_data['tree'] if item['type'] == 'blob']
-        results['total_files'] = len(files)
-        
-        print(f"Found {len(files)} files in repository")
-        
-        for file_item in files:
-            file_path = file_item['path']
-            file_name = os.path.basename(file_path)
-            
-            # Skip excluded files
-            if file_name in exclude_files:
-                print(f"Skipping excluded file: {file_path}")
-                results['skipped'].append(file_path)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_name):
+        raise ValueError("code_base_link must be a GitHub owner/repository")
+    root = Path(local_dir or repo_name.split("/")[-1]).resolve()
+    excluded = {"run.py", "conf.json", ".env", "studios.json"}
+    excluded.update(exclude_files or ())
+    url = f"https://api.github.com/repos/{repo_name}/zipball/{quote(branch, safe='')}"
+    print(f"Downloading {repo_name} ({branch})...", flush=True)
+    with urlopen(url, timeout=60) as response:
+        payload = response.read()
+    results = {"downloaded": [], "skipped": [], "errors": [], "total_files": 0}
+    # Stage and validate the whole archive before replacing any project files.
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive, tempfile.TemporaryDirectory() as staging:
+        files = []
+        for member in archive.infolist():
+            path = PurePosixPath(member.filename)
+            if path.is_absolute() or ".." in path.parts or "\\" in member.filename:
+                raise ValueError(f"Unsafe repository path: {member.filename}")
+            if member.is_dir() or len(path.parts) < 2:
                 continue
-            
-            try:
-                # Download individual file
-                file_url = f"{api_base}/contents/{file_path}?ref={branch}"
-                file_response = requests.get(file_url)
-                file_response.raise_for_status()
-                file_data = file_response.json()
-                
-                # Create directory structure
-                local_file_path = os.path.join(local_dir, file_path)
-                local_file_dir = os.path.dirname(local_file_path)
-                if local_file_dir:
-                    os.makedirs(local_file_dir, exist_ok=True)
-                
-                # Decode and save file content
-                if file_data.get('encoding') == 'base64':
-                    content = base64.b64decode(file_data['content'])
-                    with open(local_file_path, 'wb') as f:
-                        f.write(content)
-                else:
-                    # Handle other encodings or plain text
-                    content = file_data.get('content', '')
-                    with open(local_file_path, 'w', encoding='utf-8') as f:
-                        f.write(content)
-                
-                print(f"Downloaded: {file_path}")
-                results['downloaded'].append(file_path)
-                
-                # Small delay to be respectful to GitHub API
-                time.sleep(0.1)
-                
-            except Exception as e:
-                error_msg = f"Error downloading {file_path}: {str(e)}"
-                print(error_msg)
-                results['errors'].append(error_msg)
+            relative = Path(*path.parts[1:])  # GitHub archives have one enclosing folder.
+            results["total_files"] += 1
+            if (relative.name in excluded or
+                    any(part in (".git", ".venv") for part in relative.parts)):
+                results["skipped"].append(relative.as_posix())
                 continue
-    
-    except Exception as e:
-        print(f"Error accessing repository: {str(e)}")
-        results['errors'].append(f"Repository access error: {str(e)}")
-        return results
-    
-    # Print summary
-    print(f"\nDownload Summary:")
-    print(f"Total files found: {results['total_files']}")
-    print(f"Successfully downloaded: {len(results['downloaded'])}")
-    print(f"Skipped (excluded): {len(results['skipped'])}")
-    print(f"Errors: {len(results['errors'])}")
-    
+            destination = root / relative
+            if not destination.resolve().is_relative_to(root):
+                raise ValueError(f"Repository path escapes project: {relative}")
+            staged = Path(staging) / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(archive.read(member))
+            files.append((relative, staged, destination))
+        if not files:
+            raise ValueError("Repository archive contains no project files")
+        available = {relative.as_posix() for relative, _, _ in files}
+        missing = [name for name in required_files if name not in available]
+        if missing:
+            raise RuntimeError(
+                f"GitHub {repo_name} at {branch} is missing required project files: " +
+                ", ".join(missing) + ". Publish the matching project changes to GitHub "
+                "or set code_base_branch to a revision containing them. "
+                "No local project files were replaced."
+            )
+        for relative, staged, destination in files:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(staged, destination)
+            results["downloaded"].append(relative.as_posix())
+    print(f"Downloaded {len(results['downloaded'])} project files.", flush=True)
     return results
 
-def update_run_file(repo_name, branch='main'):
-    """
-    Downloads and updates the run.py file itself from the repository.
-    Returns True if the file was updated, False if no update was needed.
-    """
-    current_file = os.path.abspath(__file__)
-    temp_file = current_file + ".tmp"
-    
-    api_base = f"https://api.github.com/repos/{repo_name}"
-    file_url = f"{api_base}/contents/run.py?ref={branch}"
-    
-    try:
-        # Download the latest run.py
-        file_response = requests.get(file_url)
-        file_response.raise_for_status()
-        file_data = file_response.json()
-        
-        if file_data.get('encoding') == 'base64':
-            new_content = base64.b64decode(file_data['content'])
-        else:
-            new_content = file_data.get('content', '').encode('utf-8')
-        
-        # Read current file content
-        with open(current_file, 'rb') as f:
-            current_content = f.read()
-        
-        # Compare content - decode to strings for better diff analysis
-        new_content_str = new_content.decode('utf-8', errors='ignore')
-        current_content_str = current_content.decode('utf-8', errors='ignore')
-        
-        # Remove empty lines and whitespace for comparison
-        new_clean = [line.strip() for line in new_content_str.splitlines() if line.strip()]
-        current_clean = [line.strip() for line in current_content_str.splitlines() if line.strip()]
-        
-        # Check if there are meaningful differences
-        has_meaningful_differences = new_clean != current_clean
-        
-        if not has_meaningful_differences:
-            print("run.py is already up to date (no meaningful differences).")
-            return False
-        
-        print("Meaningful differences found in run.py. Updating...")
-        
-        # Write to temporary file first
-        with open(temp_file, 'wb') as f:
-            f.write(new_content)
-        
-        # Replace the current file
-        os.replace(temp_file, current_file)
-        print("run.py has been updated successfully with meaningful changes.")
-        
-        # Restart the script with the updated version
-        # print("Restarting with updated version...")
-        subprocess.run(sys.executable, [sys.executable, current_file] + sys.argv[1:])
-        
-    except Exception as e:
-        print(f"Error updating run.py: {str(e)}")
-        # Clean up temporary file if it exists
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
+
+def ensure_project_files():
+    """Fetch the project before importing its installer on a fresh server."""
+    root = Path(__file__).resolve().parent
+    marker = f"{os.getpid()}:{root}"
+    if os.environ.get("SPIKING_RL_PROJECT_DOWNLOADED") == marker:
+        return True  # A dependency-setup exec keeps the same process ID.
+    missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
+    if not missing:
         return False
+    repository, branch = repository_settings(root)
+    if "--skipupdate" in sys.argv or repository in ("", "."):
+        raise RuntimeError(
+            "Project files are missing: " + ", ".join(missing) +
+            ". Allow downloads and set code_base_link to a GitHub owner/repository."
+        )
+    download_repo_files(repository, branch, local_dir=root, required_files=BOOTSTRAP_FILES)
+    missing = [name for name in BOOTSTRAP_FILES if not (root / name).is_file()]
+    if missing:
+        raise RuntimeError("Downloaded repository is missing required files: " + ", ".join(missing))
+    os.environ["SPIKING_RL_PROJECT_DOWNLOADED"] = marker
+    return True
+
+
+def update_run_file(repo_name, branch=DEFAULT_BRANCH):
+    """Replace the launcher and restart once all other project files are ready."""
+    current = Path(__file__).resolve()
+    url = f"https://raw.githubusercontent.com/{repo_name}/{quote(branch, safe='')}/run.py"
+    with urlopen(url, timeout=60) as response:
+        content = response.read()
+    if content == current.read_bytes():
+        print("run.py is already up to date.")
+        return False
+    compile(content, str(current), "exec")
+    temporary = current.with_suffix(".py.tmp")
+    temporary.write_bytes(content)
+    os.replace(temporary, current)
+    print("run.py updated. Restarting...", flush=True)
+    os.execv(sys.executable, [sys.executable, str(current), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    try:
+        _project_downloaded = ensure_project_files()
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as error:
+        sys.exit(f"Cannot prepare project: {error}")
+    if _project_downloaded and "--onlyupdate" in sys.argv:
+        print("Only updated codebase. Skipping training...")
+        sys.exit(0)
+    from bootstrap import ensure_dependencies
+    ensure_dependencies(__file__)
+else:
+    _project_downloaded = False
+
+import subprocess, time, json, torch, requests
+from dotenv import load_dotenv
 
 def isValidPath(string):
     """
@@ -247,20 +220,18 @@ if(0 < countRunningInstances() and "--forcemultipleruns" not in sys.argv):
     exit()
 
 # Before everything, update to the latest codebase
-if os.getenv("code_base_link") != "." and os.getenv("code_base_link") != None and not "--skipupdate" in sys.argv:
+if os.getenv("code_base_link") not in (".", "", None) and "--skipupdate" not in sys.argv and not _project_downloaded:
     try:
         print("Updating codebase...")
-    
-        # First update run.py itself
-        print("Checking for run.py updates...")
-        if update_run_file(os.getenv("code_base_link"), "master"):
-            # If updated, the script will restart and we won't reach here
-            pass
-        else:
-            # Then update other files (excluding run.py)
-            download_repo_files(os.getenv("code_base_link"), "master", ["run.py"], os.path.dirname(os.path.abspath(__file__)))
+        repository, branch = repository_settings(Path(__file__).resolve().parent)
+        download_repo_files(repository, branch, local_dir=Path(__file__).resolve().parent,
+                            required_files=BOOTSTRAP_FILES)
+        # Updated requirements must be installed before training imports them.
+        os.environ["SPIKING_RL_PROJECT_DOWNLOADED"] = f"{os.getpid()}:{Path(__file__).resolve().parent}"
+        if not update_run_file(repository, branch):
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
     except Exception as e:
-        print(f"Error updating codebase: {str(e)}")
+        sys.exit(f"Error updating codebase: {e}")
 
 if "--onlyupdate" in sys.argv:
     print("Only updated codebase. Skipping training...")

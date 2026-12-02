@@ -39,10 +39,13 @@ environment. `requirements-training.txt` selects CPU PyTorch, matching the curre
 PPO trainer, and MyoSuite 2.x with its compatible Gymnasium and MuJoCo versions.
 These replace the older full-machine `requirements.txt` export for this experiment.
 
-To start on another server without cloning, copy just `run.py` and your
-`conf.json` into an empty folder, then run `python3 run.py` there. The launcher
-downloads the project from `jafarpanahi1128874/Spiking_RL` on `main` using only
-Python's standard library, then installs dependencies and starts your config.
+To start on another server without cloning, copy `run.py`, your `conf.json`, and
+your existing `.env` with an explicit `code_base_link` into an empty folder, then
+run `python3 run.py` there. The launcher downloads the configured GitHub project
+using only Python's standard library, then installs dependencies and starts your
+config. There is no built-in repository fallback: without an explicit
+`code_base_link`, neither launcher contacts GitHub. An already downloaded project
+can run locally; missing required files cause a clear error instead of a download.
 Local `conf.json`, `.env`, and `studios.json` files are preserved during downloads.
 The server still needs the setup prerequisites listed above.
 Publish the matching project changes to the selected GitHub repository and branch
@@ -50,16 +53,17 @@ before copying the launcher. The archive must include `bootstrap.py`,
 `install_dependencies.sh`, `requirements-training.txt`, and `run_experiments.py`;
 the launcher rejects an incomplete version before replacing any local files.
 
-To use a fork or another branch, place these optional settings in `.env` beside
-`run.py` (environment variables take precedence):
+Configure the repository in your existing `.env` beside `run.py`. The branch is
+optional and defaults to `main`; explicitly supplied environment variables take
+precedence over the file:
 
 ```dotenv
 code_base_link=owner/repository
 code_base_branch=main
 ```
 
-Both `run.py` and `run_experiments.py` check GitHub before dependency setup and
-training, using this repository's `main` branch by default. They share a local
+When `code_base_link` is configured, both `run.py` and `run_experiments.py` check
+GitHub before dependency setup and training. They share a local
 `.github-update.json` file containing the repository, branch, and last successfully
 downloaded commit ID. If that ID still matches GitHub and the required project
 files exist, they skip downloading the archive. Otherwise they download the exact
@@ -85,9 +89,9 @@ python3 run_experiments.py --onlyupdate
 python3 run_experiments.py --skipupdate --config conf.json
 ```
 
-Normal launches require network access for the small GitHub commit check, even
-when the archive download is skipped. Dependency installation requires package
-index access when packages need installing.
+Launches with GitHub updates enabled require network access for the small commit
+check, even when the archive download is skipped. Dependency installation
+requires package index access when packages need installing.
 
 The elbow comparison configuration is in `confExamples/elbow_comparison.json`.
 Run the experiment with:

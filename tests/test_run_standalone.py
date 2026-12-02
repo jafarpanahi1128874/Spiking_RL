@@ -42,15 +42,18 @@ def archive_bytes(files):
 
 
 class StandaloneLauncherTest(unittest.TestCase):
+    REPOSITORY = "example/training-project"
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="spiking standalone ")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.helpers = launcher_helpers()
         self.helpers.__file__ = str(self.root / "run.py")
-        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.enterContext(patch.dict(os.environ, {"code_base_link": self.REPOSITORY}, clear=True))
 
     def test_dotenv_repository_and_branch_with_environment_override(self):
+        os.environ.pop("code_base_link")
         (self.root / ".env").write_text(
             '  export code_base_link = "someone/fork" # custom repository\n'
             "code_base_branch='feature/server'\n"
@@ -60,6 +63,64 @@ class StandaloneLauncherTest(unittest.TestCase):
         os.environ["code_base_link"] = "another/repo"
         self.assertEqual(self.helpers.repository_settings(self.root),
                          ("another/repo", "feature/server"))
+
+    def test_no_repository_setting_skips_github_even_with_a_previous_download_record(self):
+        self.create_cached_project()
+        with patch.dict(os.environ, {}, clear=True), patch.object(self.helpers, "urlopen") as fetch:
+            self.assertEqual(self.helpers.repository_settings(self.root), ("", "main"))
+            self.assertFalse(self.helpers.ensure_project_files())
+        fetch.assert_not_called()
+        self.assertFalse((self.root / self.helpers.UPDATE_LOCK_FILE).exists())
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_unrelated_dotenv_settings_do_not_enable_downloads(self):
+        self.create_cached_project()
+        (self.root / ".env").write_text("session_name=homePC_Ubuntu\ncode_base_branch=main\n")
+        with patch.dict(os.environ, {}, clear=True), patch.object(self.helpers, "urlopen") as fetch:
+            self.assertFalse(self.helpers.ensure_project_files())
+        fetch.assert_not_called()
+
+    def test_explicit_dotenv_repository_enables_download_without_exporting_settings(self):
+        (self.root / ".env").write_text("code_base_link=someone/fork\n")
+        with patch.dict(os.environ, {}, clear=True), patch.object(self.helpers, "urlopen", side_effect=[
+            self.commit_response(), io.BytesIO(archive_bytes(self.project_files()))
+        ]) as fetch:
+            self.assertTrue(self.helpers.ensure_project_files())
+            self.assertEqual(dict(os.environ), {})
+        self.assertIn("/repos/someone/fork/commits/main", fetch.call_args_list[0].args[0])
+
+    def test_both_entry_points_make_no_requests_without_dotenv_or_repository_variable(self):
+        shutil.copyfile(ROOT / "run.py", self.root / "run.py")
+        shutil.copyfile(ROOT / "run_experiments.py", self.root / "run_experiments.py")
+        wrapper = '''
+import runpy, sys, urllib.request
+def fail(*args, **kwargs):
+    print("UNEXPECTED_NETWORK_REQUEST")
+    raise AssertionError("No repository was configured")
+urllib.request.urlopen = fail
+entry = sys.argv[1]
+sys.path.insert(0, str(__import__("pathlib").Path(entry).parent))
+sys.argv = [entry, "--onlyupdate"]
+runpy.run_path(entry, run_name="__main__")
+'''
+        for complete in (False, True):
+            if complete:
+                for name in self.helpers.BOOTSTRAP_FILES:
+                    (self.root / name).touch(exist_ok=True)
+            for entry in ("run.py", "run_experiments.py"):
+                with self.subTest(complete=complete, entry=entry):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-S", "-c", wrapper, str(self.root / entry)],
+                        cwd=self.root, env={}, capture_output=True, text=True, timeout=20
+                    )
+                    self.assertEqual(result.returncode, 0 if complete else 1, result.stderr)
+                    self.assertNotIn("UNEXPECTED_NETWORK_REQUEST", result.stdout)
+                    self.assertNotIn("Downloading ", result.stdout)
+                    if not complete:
+                        self.assertIn("Project files are missing", result.stderr)
+                    self.assertFalse((self.root / ".env").exists())
+                    self.assertFalse((self.root / "conf.json").exists())
+                    self.assertFalse((self.root / self.helpers.UPDATE_STATE_FILE).exists())
 
     def test_archive_keeps_local_settings_and_downloads_nested_assets(self):
         for name in ("conf.json", ".env", "studios.json"):
@@ -106,7 +167,7 @@ class StandaloneLauncherTest(unittest.TestCase):
     def create_cached_project(self, commit=None):
         for name in self.helpers.BOOTSTRAP_FILES:
             (self.root / name).write_text("# local code")
-        state = {"repository": self.helpers.DEFAULT_REPOSITORY, "branch": "main",
+        state = {"repository": self.REPOSITORY, "branch": "main",
                  "commit": commit or self.COMMIT}
         (self.root / self.helpers.UPDATE_STATE_FILE).write_text(json.dumps(state))
         return state
@@ -145,7 +206,8 @@ class StandaloneLauncherTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())["commit"], self.NEXT_COMMIT)
 
     def test_repository_and_branch_are_part_of_the_cache_key(self):
-        for environment in ({"code_base_link": "someone/fork"}, {"code_base_branch": "other"}):
+        for environment in ({"code_base_link": "someone/fork"},
+                            {"code_base_link": self.REPOSITORY, "code_base_branch": "other"}):
             with self.subTest(environment=environment), patch.dict(os.environ, environment, clear=True):
                 self.create_cached_project()
                 with patch.object(self.helpers, "urlopen", side_effect=[
@@ -153,7 +215,7 @@ class StandaloneLauncherTest(unittest.TestCase):
                 ]):
                     self.assertTrue(self.helpers.ensure_project_files())
                 state = json.loads((self.root / self.helpers.UPDATE_STATE_FILE).read_text())
-                self.assertEqual(state["repository"], environment.get("code_base_link", self.helpers.DEFAULT_REPOSITORY))
+                self.assertEqual(state["repository"], environment["code_base_link"])
                 self.assertEqual(state["branch"], environment.get("code_base_branch", "main"))
 
     def test_missing_or_invalid_record_downloads_even_when_project_files_exist(self):

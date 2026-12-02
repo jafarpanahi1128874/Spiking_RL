@@ -16,7 +16,6 @@ from urllib.request import urlopen
 import zipfile
 
 
-DEFAULT_REPOSITORY = "jafarpanahi1128874/Spiking_RL"
 DEFAULT_BRANCH = "main"
 UPDATE_STATE_FILE = ".github-update.json"
 UPDATE_LOCK_FILE = ".github-update.lock"
@@ -39,7 +38,7 @@ def repository_settings(root):
                 values = shlex.split(value, comments=True)
                 settings[key] = os.path.expandvars(values[0]) if values else ""
     return (
-        os.environ.get("code_base_link", settings.get("code_base_link", DEFAULT_REPOSITORY)),
+        os.environ.get("code_base_link", settings.get("code_base_link", "")),
         os.environ.get("code_base_branch", settings.get("code_base_branch", DEFAULT_BRANCH)),
     )
 
@@ -164,6 +163,8 @@ def ensure_project_files(entry_file=None):
                 "Project files are missing: " + ", ".join(missing) +
                 ". Allow downloads and set code_base_link to a GitHub owner/repository."
             )
+        if not skip and not repository:
+            print("GitHub updates disabled: code_base_link is not set.", flush=True)
         return False
     with project_update_lock(root):
         commit = latest_commit(repository, branch)
